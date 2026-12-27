@@ -6,10 +6,11 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -34,6 +35,8 @@ from ruruka_pet.quota_api import (
     infer_pool,
     load_quota_cache,
     parse_quota_summary_groups,
+    refresh_snapshot_countdowns,
+    reset_http_session,
     save_quota_cache,
     summarize_network_error,
 )
@@ -152,7 +155,7 @@ class PetTests(unittest.TestCase):
             fake_tok = {"access_token": "tok", "refresh_token": "ref", "expires_at": 9999999999.0}
             with (
                 patch("ruruka_pet.quota_api.load_saved_token", return_value=fake_tok),
-                patch("ruruka_pet.quota_api.requests.post", side_effect=ConnectionError("ConnectionError: getaddrinfo failed")),
+                patch("ruruka_pet.quota_api._http_post", side_effect=ConnectionError("ConnectionError: getaddrinfo failed")),
             ):
                 offline_snap = fetch_quota_snapshot(cfg, cache_file=cache_file)
             self.assertFalse(offline_snap.is_demo)
@@ -165,7 +168,7 @@ class PetTests(unittest.TestCase):
             empty_cache = Path(td) / "missing_cache.json"
             with (
                 patch("ruruka_pet.quota_api.load_saved_token", return_value=fake_tok),
-                patch("ruruka_pet.quota_api.requests.post", side_effect=ConnectionError("HTTPSConnectionPool raw stack trace")),
+                patch("ruruka_pet.quota_api._http_post", side_effect=ConnectionError("HTTPSConnectionPool raw stack trace")),
             ):
                 no_cache_snap = fetch_quota_snapshot(cfg, cache_file=empty_cache)
             self.assertTrue(no_cache_snap.is_offline)
@@ -461,6 +464,134 @@ class PetTests(unittest.TestCase):
                 win._on_feed_icecream()
                 self.assertEqual(m_speak.call_count + m_play.call_count, 2)
             win.close()
+
+    def test_fast_sync_meta_cache_and_single_request(self) -> None:
+        reset_http_session()
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = Path(td) / "quota_cache.json"
+            token_store: dict[str, object] = {
+                "access_token": "tok-1",
+                "refresh_token": "ref-1",
+                "expires_at": time.time() + 3600,
+            }
+            called_urls: list[str] = []
+
+            def fake_post(url: str, cfg: PetConfig, **kwargs: object) -> MagicMock:
+                called_urls.append(url)
+                resp = MagicMock()
+                resp.status_code = 200
+                if "loadCodeAssist" in url:
+                    resp.json.return_value = {
+                        "cloudaicompanionProject": "proj-123",
+                        "paidTier": {"id": "g1-pro-tier"},
+                    }
+                elif "retrieveUserQuotaSummary" in url:
+                    resp.json.return_value = {
+                        "groups": [
+                            {
+                                "displayName": "Gemini Models",
+                                "buckets": [
+                                    {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.91},
+                                ],
+                            }
+                        ]
+                    }
+                else:
+                    resp.status_code = 404
+                return resp
+
+            def fake_save_token(updated: dict[str, object]) -> None:
+                token_store.clear()
+                token_store.update(updated)
+
+            cfg = PetConfig(quota_source="auto", enable_udp_listener=False, voice_enabled=False)
+            with (
+                patch("ruruka_pet.quota_api.load_saved_token", side_effect=lambda: dict(token_store)),
+                patch("ruruka_pet.quota_api.save_token", side_effect=fake_save_token),
+                patch("ruruka_pet.quota_api._http_post", side_effect=fake_post),
+            ):
+                # 第 1 次：无元信息缓存 -> loadCodeAssist + retrieveUserQuotaSummary（共 2 次，无 userinfo）
+                snap1 = fetch_quota_snapshot(cfg, cache_file=cache_file)
+                self.assertFalse(snap1.is_offline)
+                self.assertEqual(snap1.plan_tier, "G1-PRO-TIER")
+                self.assertEqual(len(called_urls), 2)
+                self.assertTrue(any("loadCodeAssist" in u for u in called_urls))
+                self.assertTrue(any("retrieveUserQuotaSummary" in u for u in called_urls))
+                self.assertEqual(token_store.get("project_id"), "proj-123")
+
+                # 第 2 次：命中元信息缓存 -> 仅 1 次 retrieveUserQuotaSummary
+                called_urls.clear()
+                snap2 = fetch_quota_snapshot(cfg, cache_file=cache_file)
+                self.assertEqual(snap2.plan_tier, "G1-PRO-TIER")
+                self.assertEqual(len(called_urls), 1)
+                self.assertIn("retrieveUserQuotaSummary", called_urls[0])
+
+    def test_incremental_diff_and_adaptive_polling(self) -> None:
+        cfg = PetConfig(
+            quota_source="demo",
+            refresh_interval_sec=60,
+            enable_udp_listener=False,
+            voice_enabled=False,
+        )
+        with patch("ruruka_pet.ui_pet.save_config"):
+            win = RurukaPetWindow(cfg)
+            snap1 = build_demo_snapshot()
+            snap1.is_demo = False
+            snap1.plan_tier = "G1-PRO-TIER"
+            win._on_quota_fetched(snap1)
+            first_card = win.dock.all_layout.itemAt(0).widget()
+            self.assertIsNotNone(first_card)
+            self.assertEqual(win._poll_timer.interval(), 60_000)
+
+            # 连续收到数据完全相同的快照：不重建卡片、不重建托盘菜单，并逐步闲时降频
+            with patch.object(win, "_rebuild_tray_menu") as m_tray:
+                for i in range(6):
+                    same = build_demo_snapshot()
+                    same.is_demo = False
+                    same.plan_tier = "G1-PRO-TIER"
+                    same.fetched_at = snap1.fetched_at + (i + 1) * 60
+                    win._on_quota_fetched(same)
+                m_tray.assert_not_called()
+            self.assertIs(win.dock.all_layout.itemAt(0).widget(), first_card)
+            self.assertEqual(win._unchanged_polls, 6)
+            self.assertEqual(win._poll_timer.interval(), 180_000)
+
+            # 收到 Antigravity 完成事件：立刻恢复基础频率并启动 2 秒防抖刷新
+            win._last_sync_monotonic = time.monotonic() - 20.0
+            win._on_udp_event("celebrate", "")
+            self.assertEqual(win._unchanged_polls, 0)
+            self.assertEqual(win._poll_timer.interval(), 60_000)
+            self.assertTrue(win._event_refresh_timer.isActive())
+
+            # 收起额度面板时自动停止轮询，展开时恢复
+            win._toggle_quota_dock()
+            self.assertFalse(win._poll_timer.isActive())
+            self.assertFalse(win._event_refresh_timer.isActive())
+            win._toggle_quota_dock()
+            self.assertTrue(win._poll_timer.isActive())
+
+            # 额度实际发生变化时应触发卡片与菜单重建
+            changed = build_demo_snapshot()
+            changed.is_demo = False
+            changed.plan_tier = "G1-PRO-TIER"
+            changed.models[0].remaining_pct = 80.0
+            changed.models[0].buckets[0].remaining_pct = 80.0
+            with patch.object(win, "_rebuild_tray_menu") as m_tray2:
+                win._on_quota_fetched(changed)
+                m_tray2.assert_called_once()
+            self.assertIsNot(win.dock.all_layout.itemAt(0).widget(), first_card)
+            win.close()
+
+    def test_countdown_expiry_triggers_reset_flag(self) -> None:
+        snap = build_demo_snapshot()
+        snap.models[0].buckets[0].reset_countdown = "1 分钟"
+        snap.models[0].buckets[0].reset_time_iso = (
+            datetime.now(timezone.utc) - timedelta(seconds=5)
+        ).isoformat()
+        changed, just_reset = refresh_snapshot_countdowns(snap)
+        self.assertTrue(changed)
+        self.assertTrue(just_reset)
+        self.assertEqual(snap.models[0].buckets[0].reset_countdown, "即将重置")
 
 
 if __name__ == "__main__":

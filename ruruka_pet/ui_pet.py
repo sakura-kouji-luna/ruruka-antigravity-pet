@@ -83,7 +83,9 @@ from .quota_api import (
     load_quota_cache,
     load_saved_token,
     refresh_snapshot_countdowns,
+    reset_http_session,
     run_google_oauth_login,
+    snapshot_signature,
     summarize_network_error,
 )
 from .sprite_processor import ensure_sprites
@@ -114,13 +116,14 @@ def _log(msg: str) -> None:
 class QuotaWorker(QObject):
     finished = pyqtSignal(object)
 
-    def __init__(self, cfg: PetConfig) -> None:
+    def __init__(self, cfg: PetConfig, force_refresh_meta: bool = False) -> None:
         super().__init__()
         self.cfg = cfg
+        self.force_refresh_meta = force_refresh_meta
 
     def run(self) -> None:
         try:
-            snapshot = fetch_quota_snapshot(self.cfg)
+            snapshot = fetch_quota_snapshot(self.cfg, force_refresh_meta=self.force_refresh_meta)
         except Exception as exc:
             _log(f"QuotaWorker error: {exc}")
             short_msg, detail = summarize_network_error(str(exc))
@@ -716,6 +719,9 @@ class QuotaDockWidget(QFrame):
         self.cfg = cfg
         self.snapshot: QuotaSnapshot | None = None
         self._suppress_combo_signal = False
+        self._last_pill_sig: tuple[Any, ...] | None = None
+        self._last_combo_sig: tuple[Any, ...] | None = None
+        self._last_cards_sig: tuple[Any, ...] | None = None
         self.setObjectName("QuotaDock")
         self.setFixedWidth(276)
 
@@ -890,55 +896,92 @@ class QuotaDockWidget(QFrame):
         self.btn_refresh.setEnabled(False)
         self.status_lbl.setText("⏳ 正在同步使用量...")
 
-    def update_snapshot(self, snapshot: QuotaSnapshot) -> None:
+    def _compute_cards_sig(self, snapshot: QuotaSnapshot) -> tuple[Any, ...]:
+        if self.cfg.compact_single_group:
+            cur = self.current_model()
+            items = [cur] if cur is not None else (snapshot.models[:1] if snapshot.models else [])
+        else:
+            items = snapshot.models
+        return (
+            bool(self.cfg.compact_single_group),
+            self.cfg.selected_model_id,
+            tuple(
+                (
+                    m.model_id,
+                    m.display_name,
+                    round(m.remaining_pct, 1),
+                    m.reset_countdown,
+                    tuple(
+                        (b.bucket_id, b.label, round(b.remaining_pct, 1), b.reset_countdown)
+                        for b in m.buckets
+                    ),
+                )
+                for m in items
+            ),
+        )
+
+    def update_snapshot(self, snapshot: QuotaSnapshot) -> bool:
+        """增量更新看板内容；当模型组与卡片无变化时仅刷新底部时间，返回是否有实质变更。"""
         self.btn_refresh.setEnabled(True)
         self.snapshot = snapshot
 
-        if snapshot.is_offline:
-            self.tier_pill.setText("离线")
-            self.tier_pill.setToolTip(
-                f"{snapshot.plan_tier} · 离线缓存" if snapshot.plan_tier and not snapshot.is_demo else "当前未联网"
-            )
-            self.tier_pill.setStyleSheet(
-                "background-color: rgba(148, 163, 184, 0.22); color: #cbd5e1;"
-                "border: 1px solid rgba(148, 163, 184, 0.45); border-radius: 5px;"
-                "padding: 1px 6px; font-size: 9px; font-weight: 700;"
-            )
-        elif snapshot.is_demo:
-            self.tier_pill.setText(snapshot.plan_tier or "DEMO")
-            self.tier_pill.setToolTip("演示数据")
-            self.tier_pill.setStyleSheet(
-                "background-color: rgba(245, 158, 11, 0.22); color: #fde68a;"
-                "border: 1px solid rgba(251, 191, 36, 0.55); border-radius: 5px;"
-                "padding: 1px 5px; font-size: 9px; font-weight: 700;"
-            )
-        else:
-            self.tier_pill.setText(snapshot.plan_tier or "ACTIVE")
-            self.tier_pill.setToolTip("实时同步")
-            self.tier_pill.setStyleSheet(
-                "background-color: rgba(16, 185, 129, 0.22); color: #a7f3d0;"
-                "border: 1px solid rgba(52, 211, 153, 0.55); border-radius: 5px;"
-                "padding: 1px 5px; font-size: 9px; font-weight: 700;"
-            )
+        pill_sig = (bool(snapshot.is_offline), bool(snapshot.is_demo), snapshot.plan_tier)
+        pill_changed = pill_sig != self._last_pill_sig
+        if pill_changed:
+            self._last_pill_sig = pill_sig
+            if snapshot.is_offline:
+                self.tier_pill.setText("离线")
+                self.tier_pill.setToolTip(
+                    f"{snapshot.plan_tier} · 离线缓存" if snapshot.plan_tier and not snapshot.is_demo else "当前未联网"
+                )
+                self.tier_pill.setStyleSheet(
+                    "background-color: rgba(148, 163, 184, 0.22); color: #cbd5e1;"
+                    "border: 1px solid rgba(148, 163, 184, 0.45); border-radius: 5px;"
+                    "padding: 1px 6px; font-size: 9px; font-weight: 700;"
+                )
+            elif snapshot.is_demo:
+                self.tier_pill.setText(snapshot.plan_tier or "DEMO")
+                self.tier_pill.setToolTip("演示数据")
+                self.tier_pill.setStyleSheet(
+                    "background-color: rgba(245, 158, 11, 0.22); color: #fde68a;"
+                    "border: 1px solid rgba(251, 191, 36, 0.55); border-radius: 5px;"
+                    "padding: 1px 5px; font-size: 9px; font-weight: 700;"
+                )
+            else:
+                self.tier_pill.setText(snapshot.plan_tier or "ACTIVE")
+                self.tier_pill.setToolTip("实时同步")
+                self.tier_pill.setStyleSheet(
+                    "background-color: rgba(16, 185, 129, 0.22); color: #a7f3d0;"
+                    "border: 1px solid rgba(52, 211, 153, 0.55); border-radius: 5px;"
+                    "padding: 1px 5px; font-size: 9px; font-weight: 700;"
+                )
 
-        self._suppress_combo_signal = True
-        self.model_combo.clear()
-        for m in snapshot.models:
-            self.model_combo.addItem(f"{m.display_name}  ({m.remaining_pct:.0f}%)", m.model_id)
+        combo_sig = tuple((m.model_id, m.display_name, round(m.remaining_pct, 1)) for m in snapshot.models)
+        combo_changed = combo_sig != self._last_combo_sig
+        if combo_changed:
+            self._last_combo_sig = combo_sig
+            self._suppress_combo_signal = True
+            self.model_combo.clear()
+            for m in snapshot.models:
+                self.model_combo.addItem(f"{m.display_name}  ({m.remaining_pct:.0f}%)", m.model_id)
 
-        target_idx = 0
-        if self.cfg.selected_model_id:
-            found = self.model_combo.findData(self.cfg.selected_model_id)
-            if found >= 0:
-                target_idx = found
-        if self.model_combo.count() > 0:
-            self.model_combo.setCurrentIndex(target_idx)
-            chosen = self.model_combo.itemData(target_idx)
-            if isinstance(chosen, str):
-                self.cfg.selected_model_id = chosen
-        self._suppress_combo_signal = False
+            target_idx = 0
+            if self.cfg.selected_model_id:
+                found = self.model_combo.findData(self.cfg.selected_model_id)
+                if found >= 0:
+                    target_idx = found
+            if self.model_combo.count() > 0:
+                self.model_combo.setCurrentIndex(target_idx)
+                chosen = self.model_combo.itemData(target_idx)
+                if isinstance(chosen, str):
+                    self.cfg.selected_model_id = chosen
+            self._suppress_combo_signal = False
 
-        self._rebuild_all_models_list()
+        cards_sig = self._compute_cards_sig(snapshot)
+        cards_changed = cards_sig != self._last_cards_sig
+        if cards_changed:
+            self._last_cards_sig = cards_sig
+            self._rebuild_all_models_list()
 
         ts = time.strftime("%H:%M", time.localtime(snapshot.fetched_at))
         if snapshot.is_offline and snapshot.is_cached:
@@ -963,12 +1006,17 @@ class QuotaDockWidget(QFrame):
             self.status_lbl.setText(f"✓ 已同步 · {ts}")
             self.status_lbl.setToolTip("实时同步正常（点击打开设置）")
 
-    def refresh_countdowns(self) -> None:
-        """在不联网的情况下原地更新已显示额度的重置倒计时。"""
+        return pill_changed or combo_changed or cards_changed
+
+    def refresh_countdowns(self) -> bool:
+        """在不联网的情况下原地更新已显示额度的重置倒计时；若刚跨过重置零点返回 True。"""
         if not self.snapshot or not self.snapshot.models:
-            return
-        refresh_snapshot_countdowns(self.snapshot)
-        self._rebuild_all_models_list()
+            return False
+        changed, just_reset = refresh_snapshot_countdowns(self.snapshot)
+        if changed:
+            self._last_cards_sig = self._compute_cards_sig(self.snapshot)
+            self._rebuild_all_models_list()
+        return just_reset
 
     def current_model(self) -> ModelQuota | None:
         if not self.snapshot or not self.snapshot.models:
@@ -987,8 +1035,10 @@ class QuotaDockWidget(QFrame):
                 w.deleteLater()
 
         if not self.snapshot or not self.snapshot.models:
+            self._last_cards_sig = None
             return
 
+        self._last_cards_sig = self._compute_cards_sig(self.snapshot)
         if self.cfg.compact_single_group:
             cur = self.current_model()
             items = [cur] if cur is not None else [self.snapshot.models[0]]
@@ -1410,6 +1460,10 @@ class RurukaPetWindow(QWidget):
         self._settings_dlg: SettingsDialog | None = None
         self._low_quota_warned_model: str = ""
         self._consecutive_failures: int = 0
+        self._unchanged_polls: int = 0
+        self._last_quota_sig: tuple[Any, ...] | None = None
+        self._last_sync_monotonic: float = 0.0
+        self._hidden_to_tray: bool = False
         self.voice = RurukaVoicePlayer(self.cfg, self)
 
         self._apply_window_flags()
@@ -1477,10 +1531,15 @@ class RurukaPetWindow(QWidget):
         self._mood_timer.setSingleShot(True)
         self._mood_timer.timeout.connect(self._sync_mood_with_quota)
 
-        # 额度定时轮询（离线时自动指数退避，恢复联网后复位）
+        # 额度定时轮询（隐藏停刷 + 闲时自适应降频 + 离线指数退避）
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self.refresh_quota)
-        self._poll_timer.start(max(15, self.cfg.refresh_interval_sec) * 1000)
+        self._sync_poll_timer_state()
+
+        # 事件驱动防抖刷新（Antigravity 对话结束或重置倒计时归零后精准拉取）
+        self._event_refresh_timer = QTimer(self)
+        self._event_refresh_timer.setSingleShot(True)
+        self._event_refresh_timer.timeout.connect(self.refresh_quota)
 
         # 每分钟在本地刷新重置倒计时（零网络开销）
         self._countdown_timer = QTimer(self)
@@ -1496,8 +1555,9 @@ class RurukaPetWindow(QWidget):
         self._setup_tray()
         self._restore_position()
 
-        # 启动后立即拉取一次额度并问候（仅显示气泡，不自动发声）
-        QTimer.singleShot(300, self.refresh_quota)
+        # 启动后仅在额度看板展开时立即拉取一次额度，并展示问候气泡（不自动发声）
+        if self._should_poll_now():
+            QTimer.singleShot(300, self.refresh_quota)
         QTimer.singleShot(
             800,
             lambda: self.say(
@@ -1566,8 +1626,10 @@ class RurukaPetWindow(QWidget):
                 self.raise_()
                 self.activateWindow()
             else:
+                self._hidden_to_tray = False
                 self.show()
                 self.raise_()
+                self._on_quota_visibility_restored()
 
     def _hide_bubble(self) -> None:
         if not self.bubble.isVisible():
@@ -1700,9 +1762,13 @@ class RurukaPetWindow(QWidget):
 
     def _on_udp_event(self, ev: str, msg: str) -> None:
         if ev in ("thinking", "planning"):
+            self._unchanged_polls = 0
+            self._sync_poll_timer_state()
             q = pick_quote("thinking")
             self.say(msg or q.text, "thinking", 5000, speak=False)
         elif ev in ("coding", "review"):
+            self._unchanged_polls = 0
+            self._sync_poll_timer_state()
             self.say(
                 msg or "正在检索代码线索，别打扰我。",
                 "thinking",
@@ -1712,43 +1778,98 @@ class RurukaPetWindow(QWidget):
         elif ev in ("celebrate", "done", "stop"):
             q = pick_quote("celebrate")
             self.say(msg or q.text, "icecream", 5500, speak=False)
+            self._schedule_event_refresh(delay_ms=2000)
         elif ev == "idle":
             self._sync_mood_with_quota()
 
-    # ---------------- 额度轮询 ----------------
+    # ---------------- 额度轮询（事件驱动 + 闲时降频 + 隐藏停刷） ----------------
+
+    def _should_poll_now(self) -> bool:
+        return (not self._hidden_to_tray) and (not self.cfg.hide_quota_dock)
+
+    def _compute_poll_interval_ms(self) -> int:
+        base_sec = max(15, int(self.cfg.refresh_interval_sec))
+        if self._consecutive_failures > 0:
+            sec = min(300, base_sec * (2 ** min(self._consecutive_failures, 3)))
+        elif self._unchanged_polls >= 6:
+            sec = min(300, base_sec * 3)
+        elif self._unchanged_polls >= 3:
+            sec = min(300, base_sec * 2)
+        else:
+            sec = base_sec
+        return sec * 1000
+
+    def _sync_poll_timer_state(self) -> None:
+        if not self._should_poll_now():
+            if self._poll_timer.isActive():
+                self._poll_timer.stop()
+            return
+        interval_ms = self._compute_poll_interval_ms()
+        if not self._poll_timer.isActive() or self._poll_timer.interval() != interval_ms:
+            self._poll_timer.start(interval_ms)
+
+    def _schedule_event_refresh(self, delay_ms: int = 2000, min_gap_sec: float = 8.0) -> None:
+        """Antigravity 对话结束或限额倒计时归零后，带防抖精准刷新一次最新额度。"""
+        self._unchanged_polls = 0
+        self._sync_poll_timer_state()
+        if not self._should_poll_now():
+            return
+        if self._last_sync_monotonic > 0 and (time.monotonic() - self._last_sync_monotonic) < min_gap_sec:
+            return
+        self._event_refresh_timer.start(max(200, int(delay_ms)))
+
+    def _on_quota_visibility_restored(self) -> None:
+        self._unchanged_polls = 0
+        self._sync_poll_timer_state()
+        if self._should_poll_now() and (
+            self._last_sync_monotonic <= 0 or (time.monotonic() - self._last_sync_monotonic) >= 30.0
+        ):
+            self.refresh_quota()
 
     def _on_countdown_tick(self) -> None:
         if self.isVisible() and self.dock.isVisible():
-            self.dock.refresh_countdowns()
+            just_reset = self.dock.refresh_countdowns()
+            if just_reset:
+                self._schedule_event_refresh(delay_ms=3000, min_gap_sec=5.0)
 
-    def refresh_quota(self, manual: bool = False) -> None:
+    def refresh_quota(self, manual: bool = False, force_refresh_meta: bool = False) -> None:
         if manual:
             self._consecutive_failures = 0
-            self._poll_timer.setInterval(max(15, self.cfg.refresh_interval_sec) * 1000)
+            self._unchanged_polls = 0
+            self._sync_poll_timer_state()
+        elif not self._should_poll_now():
+            return
         if self._quota_thread and self._quota_thread.is_alive():
             return
         self.dock.set_loading()
-        self._quota_worker = QuotaWorker(self.cfg)
+        self._quota_worker = QuotaWorker(self.cfg, force_refresh_meta=force_refresh_meta)
         self._quota_worker.finished.connect(self._on_quota_fetched)
         self._quota_thread = threading.Thread(target=self._quota_worker.run, daemon=True)
         self._quota_thread.start()
 
     def _on_quota_fetched(self, snapshot: QuotaSnapshot) -> None:
-        self.dock.update_snapshot(snapshot)
-        self.adjustSize()
-        self._clamp_to_screen()
-        self._rebuild_tray_menu()
+        changed = self.dock.update_snapshot(snapshot)
+        if changed:
+            self.adjustSize()
+            self._clamp_to_screen()
+            self._rebuild_tray_menu()
         self._sync_mood_with_quota()
 
-        base_sec = max(15, self.cfg.refresh_interval_sec)
         if snapshot.is_offline:
             self._consecutive_failures += 1
-            backoff_sec = min(300, base_sec * (2 ** min(self._consecutive_failures, 3)))
-            self._poll_timer.setInterval(backoff_sec * 1000)
+            self._sync_poll_timer_state()
             return
 
         self._consecutive_failures = 0
-        self._poll_timer.setInterval(base_sec * 1000)
+        self._last_sync_monotonic = time.monotonic()
+
+        sig = snapshot_signature(snapshot)
+        if self._last_quota_sig is not None and sig == self._last_quota_sig:
+            self._unchanged_polls += 1
+        else:
+            self._unchanged_polls = 0
+            self._last_quota_sig = sig
+        self._sync_poll_timer_state()
 
         m = self.dock.current_model()
         if m and m.remaining_pct <= 20 and self._low_quota_warned_model != m.model_id:
@@ -1839,6 +1960,11 @@ class RurukaPetWindow(QWidget):
         self.adjustSize()
         self._clamp_to_screen()
         self._rebuild_tray_menu()
+        if self.cfg.hide_quota_dock:
+            self._event_refresh_timer.stop()
+            self._sync_poll_timer_state()
+        else:
+            self._on_quota_visibility_restored()
 
     def _toggle_lock_position(self) -> None:
         self.cfg.lock_position = not self.cfg.lock_position
@@ -1889,10 +2015,15 @@ class RurukaPetWindow(QWidget):
 
     def _toggle_visible(self) -> None:
         if self.isVisible():
+            self._hidden_to_tray = True
+            self._event_refresh_timer.stop()
+            self._sync_poll_timer_state()
             self.hide()
         else:
+            self._hidden_to_tray = False
             self.show()
             self.raise_()
+            self._on_quota_visibility_restored()
         self._rebuild_tray_menu()
 
     def open_settings(self) -> None:
@@ -1904,7 +2035,7 @@ class RurukaPetWindow(QWidget):
             if self._settings_dlg is None:
                 dlg = SettingsDialog(self.cfg)
                 dlg.config_applied.connect(self._on_config_applied)
-                dlg.auth_completed.connect(self.refresh_quota)
+                dlg.auth_completed.connect(lambda: self.refresh_quota(manual=True, force_refresh_meta=True))
                 dlg.finished.connect(self._on_settings_closed)
                 self._settings_dlg = dlg
             else:
@@ -1948,13 +2079,16 @@ class RurukaPetWindow(QWidget):
                 self._settings_dlg = None
 
     def _on_config_applied(self) -> None:
+        reset_http_session()
         self._apply_window_flags()
         self.show()
+        self._hidden_to_tray = False
         self.canvas.set_scale(self.cfg.pet_scale)
         self.canvas._update_timer_interval()
         self.voice.apply_config(self.cfg)
         self._consecutive_failures = 0
-        self._poll_timer.setInterval(max(15, self.cfg.refresh_interval_sec) * 1000)
+        self._unchanged_polls = 0
+        self._sync_poll_timer_state()
         self.adjustSize()
         self._rebuild_tray_menu()
         self.refresh_quota(manual=True)
@@ -1962,7 +2096,11 @@ class RurukaPetWindow(QWidget):
     def closeEvent(self, event: Any) -> None:  # noqa: N802
         if self._settings_dlg is not None:
             self._settings_dlg.close()
+        self._event_refresh_timer.stop()
+        self._poll_timer.stop()
+        self._countdown_timer.stop()
         self.voice.stop()
         self._udp_server.stop()
+        reset_http_session()
         self.tray.hide()
         super().closeEvent(event)

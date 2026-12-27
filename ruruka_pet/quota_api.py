@@ -29,13 +29,15 @@ from pathlib import Path
 from typing import Any
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from .config import CONFIG_DIR, QUOTA_CACHE_FILE, TOKEN_FILE, PetConfig
 
 OAUTH_CLIENT_FILE = CONFIG_DIR / "oauth_client.json"
 GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
-GOOGLE_USERINFO_ENDPOINT = "https://www.googleapis.com/oauth2/v2/userinfo"
+ACCOUNT_META_TTL_SEC = 24 * 3600
+CACHE_WRITE_MIN_INTERVAL_SEC = 300
 GOOGLE_SCOPES = " ".join(
     [
         "https://www.googleapis.com/auth/cloud-platform",
@@ -50,6 +52,57 @@ CLOUD_CODE_BASES = [
     "https://daily-cloudcode-pa.googleapis.com",
     "https://cloudcode-pa.googleapis.com",
 ]
+
+_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION: requests.Session | None = None
+_HTTP_SESSION_PROXY_KEY: tuple[str, bool] | None = None
+_LAST_CACHE_SIG: tuple[Any, ...] | None = None
+_LAST_CACHE_WRITE_AT: float = 0.0
+_LAST_CACHE_PATH: Path | None = None
+
+
+def reset_http_session() -> None:
+    """关闭并重置全局 HTTP Keep-Alive 连接池（切换代理或登出时调用）。"""
+    global _HTTP_SESSION, _HTTP_SESSION_PROXY_KEY
+    with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is not None:
+            try:
+                _HTTP_SESSION.close()
+            except Exception:
+                pass
+            _HTTP_SESSION = None
+        _HTTP_SESSION_PROXY_KEY = None
+
+
+def get_http_session(cfg: PetConfig | None = None) -> requests.Session:
+    """获取复用的全局 requests.Session（启用 HTTP Keep-Alive 连接复用）。"""
+    global _HTTP_SESSION, _HTTP_SESSION_PROXY_KEY
+    proxy_key = (
+        (cfg.proxy_url.strip(), bool(cfg.use_system_proxy))
+        if cfg is not None
+        else ("", True)
+    )
+    with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is None or _HTTP_SESSION_PROXY_KEY != proxy_key:
+            if _HTTP_SESSION is not None:
+                try:
+                    _HTTP_SESSION.close()
+                except Exception:
+                    pass
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            sess.headers.update({"Connection": "keep-alive"})
+            _HTTP_SESSION = sess
+            _HTTP_SESSION_PROXY_KEY = proxy_key
+        return _HTTP_SESSION
+
+
+def _http_post(url: str, cfg: PetConfig, **kwargs: Any) -> requests.Response:
+    """统一 POST 入口：默认复用全局 Keep-Alive Session，兼顾代理配置。"""
+    kwargs.setdefault("proxies", _build_proxies(cfg))
+    return get_http_session(cfg).post(url, **kwargs)
 
 
 def _resolve_oauth_client(token_data: dict[str, Any] | None = None) -> tuple[str, str]:
@@ -113,24 +166,85 @@ class QuotaSnapshot:
     error_detail: str = ""
 
 
-def refresh_snapshot_countdowns(snapshot: QuotaSnapshot) -> None:
-    """根据已保存的 reset_time_iso 在本地实时重算倒计时，无需联网。"""
+def snapshot_signature(snapshot: QuotaSnapshot) -> tuple[Any, ...]:
+    """计算额度快照的数据指纹（用于判断是否发生实质变动，忽略时间戳）。"""
+    return (
+        bool(snapshot.is_demo),
+        bool(snapshot.is_offline),
+        snapshot.plan_tier,
+        tuple(
+            (
+                m.model_id,
+                m.display_name,
+                round(m.remaining_pct, 1),
+                m.reset_time_iso,
+                tuple(
+                    (b.bucket_id, b.label, round(b.remaining_pct, 1), b.reset_time_iso)
+                    for b in m.buckets
+                ),
+            )
+            for m in snapshot.models
+        ),
+    )
+
+
+def refresh_snapshot_countdowns(snapshot: QuotaSnapshot) -> tuple[bool, bool]:
+    """根据已保存的 reset_time_iso 在本地实时重算倒计时，无需联网。
+
+    返回 (changed, just_reset)：
+    - changed: 是否有任意倒计时文案发生变化
+    - just_reset: 是否有桶刚从倒计时状态跨过零点变为“即将重置”
+    """
+    changed = False
+    just_reset = False
     for m in snapshot.models:
         if m.buckets:
             for b in m.buckets:
                 if b.reset_time_iso:
-                    b.reset_countdown = format_countdown(b.reset_time_iso)
+                    old = b.reset_countdown
+                    new = format_countdown(b.reset_time_iso)
+                    if new != old:
+                        b.reset_countdown = new
+                        changed = True
+                        if new == "即将重置" and old not in ("", "未知", "即将重置"):
+                            just_reset = True
             primary = min(m.buckets, key=lambda x: x.remaining_pct)
-            if primary.reset_time_iso:
+            if primary.reset_time_iso and m.reset_countdown != primary.reset_countdown:
                 m.reset_countdown = primary.reset_countdown
+                changed = True
         elif m.reset_time_iso:
-            m.reset_countdown = format_countdown(m.reset_time_iso)
+            old = m.reset_countdown
+            new = format_countdown(m.reset_time_iso)
+            if new != old:
+                m.reset_countdown = new
+                changed = True
+                if new == "即将重置" and old not in ("", "未知", "即将重置"):
+                    just_reset = True
+    return changed, just_reset
 
 
-def save_quota_cache(snapshot: QuotaSnapshot, cache_file: Path = QUOTA_CACHE_FILE) -> None:
-    """将最近一次真实同步的额度快照持久化到本地，供断网时优雅展示。"""
+def save_quota_cache(
+    snapshot: QuotaSnapshot,
+    cache_file: Path = QUOTA_CACHE_FILE,
+    force: bool = False,
+) -> bool:
+    """将最近一次真实同步的额度快照持久化到本地，供断网时优雅展示。
+
+    若额度内容与上次落盘完全相同且距上次写入不足 5 分钟，则跳过重复写盘以减少磁盘开销。
+    """
+    global _LAST_CACHE_SIG, _LAST_CACHE_WRITE_AT, _LAST_CACHE_PATH
     if snapshot.is_demo or not snapshot.models:
-        return
+        return False
+    sig = snapshot_signature(snapshot)
+    now = time.monotonic()
+    if (
+        not force
+        and cache_file == _LAST_CACHE_PATH
+        and cache_file.exists()
+        and sig == _LAST_CACHE_SIG
+        and (now - _LAST_CACHE_WRITE_AT) < CACHE_WRITE_MIN_INTERVAL_SEC
+    ):
+        return False
     try:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -167,8 +281,12 @@ def save_quota_cache(snapshot: QuotaSnapshot, cache_file: Path = QUOTA_CACHE_FIL
         tmp = cache_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(cache_file)
+        _LAST_CACHE_SIG = sig
+        _LAST_CACHE_WRITE_AT = now
+        _LAST_CACHE_PATH = cache_file
+        return True
     except Exception:
-        pass
+        return False
 
 
 def load_quota_cache(cache_file: Path = QUOTA_CACHE_FILE) -> QuotaSnapshot | None:
@@ -366,6 +484,7 @@ def save_token(token_data: dict[str, Any]) -> None:
 def clear_saved_token() -> None:
     if TOKEN_FILE.exists():
         TOKEN_FILE.unlink()
+    reset_http_session()
 
 
 def refresh_access_token(token_data: dict[str, Any], cfg: PetConfig) -> dict[str, Any]:
@@ -380,16 +499,16 @@ def refresh_access_token(token_data: dict[str, Any], cfg: PetConfig) -> dict[str
             "ANTIGRAVITY_OAUTH_CLIENT_SECRET 或在 ~/.ruruka_pet/oauth_client.json 中填写。"
         )
 
-    resp = requests.post(
+    resp = _http_post(
         GOOGLE_TOKEN_ENDPOINT,
+        cfg,
         data={
             "client_id": client_id,
             "client_secret": client_secret,
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         },
-        proxies=_build_proxies(cfg),
-        timeout=6,
+        timeout=(5, 10),
     )
     if resp.status_code != 200:
         raise RuntimeError(f"刷新 Token 失败 (HTTP {resp.status_code}): {resp.text[:200]}")
@@ -706,23 +825,101 @@ def import_local_antigravity_token(cfg: PetConfig) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Cloud Code Quota 查询
+# Cloud Code Quota 查询（复用 Keep-Alive 长连接 + 缓存账号元信息实现单请求极速同步）
 # ---------------------------------------------------------------------------
 
 
-def _fetch_userinfo(access_token: str, cfg: PetConfig) -> str:
+def _get_cached_account_meta(token_data: dict[str, Any]) -> tuple[str, str, str] | None:
+    """读取缓存的 (project_id, plan_tier, preferred_base)；超过 TTL 则失效。"""
+    updated_at = float(token_data.get("meta_updated_at") or 0.0)
+    plan_tier = str(token_data.get("plan_tier") or "").strip()
+    preferred_base = str(token_data.get("preferred_base") or "").strip()
+    project_id = str(token_data.get("project_id") or "").strip()
+    if (
+        updated_at > 0
+        and (time.time() - updated_at) < ACCOUNT_META_TTL_SEC
+        and plan_tier
+        and preferred_base in CLOUD_CODE_BASES
+    ):
+        return project_id, plan_tier, preferred_base
+    return None
+
+
+def _persist_account_meta(
+    token_data: dict[str, Any],
+    project_id: str,
+    plan_tier: str,
+    preferred_base: str,
+) -> dict[str, Any]:
+    """将几乎不变的账号元信息持久化到 token 文件，避免每次刷新重复调用 loadCodeAssist。"""
+    updated = {
+        **token_data,
+        "project_id": project_id,
+        "plan_tier": plan_tier,
+        "preferred_base": preferred_base,
+        "meta_updated_at": time.time(),
+    }
     try:
-        r = requests.get(
-            GOOGLE_USERINFO_ENDPOINT,
-            headers={"Authorization": f"Bearer {access_token}"},
-            proxies=_build_proxies(cfg),
-            timeout=8,
-        )
-        if r.status_code == 200:
-            return str(r.json().get("email", ""))
+        save_token(updated)
     except Exception:
         pass
-    return ""
+    return updated
+
+
+def _post_with_auto_reauth(
+    url: str,
+    headers: dict[str, str],
+    json_body: dict[str, Any],
+    token_data: dict[str, Any],
+    cfg: PetConfig,
+    timeout: tuple[int, int] = (5, 10),
+) -> tuple[requests.Response, dict[str, Any]]:
+    """发送 Cloud Code POST 请求；遇 401 时自动刷新 Access Token 并重试一次。"""
+    resp = _http_post(url, cfg, headers=headers, json=json_body, timeout=timeout)
+    if resp.status_code == 401 and token_data.get("refresh_token"):
+        token_data = refresh_access_token(token_data, cfg)
+        headers["Authorization"] = f"Bearer {token_data['access_token']}"
+        resp = _http_post(url, cfg, headers=headers, json=json_body, timeout=timeout)
+    return resp, token_data
+
+
+def _query_quota_groups(
+    base: str,
+    project_id: str,
+    headers: dict[str, str],
+    token_data: dict[str, Any],
+    cfg: PetConfig,
+) -> tuple[list[ModelQuota], dict[str, Any], str]:
+    """单端点查询配额组：优先 retrieveUserQuotaSummary，必要时回退 fetchAvailableModels。"""
+    body = {"project": project_id} if project_id else {}
+    summary_resp, token_data = _post_with_auto_reauth(
+        f"{base}/v1internal:retrieveUserQuotaSummary",
+        headers,
+        body,
+        token_data,
+        cfg,
+        timeout=(5, 10),
+    )
+    if summary_resp.status_code == 200:
+        parsed_groups = parse_quota_summary_groups(summary_resp.json())
+        if parsed_groups:
+            return parsed_groups, token_data, ""
+
+    models_resp, token_data = _post_with_auto_reauth(
+        f"{base}/v1internal:fetchAvailableModels",
+        headers,
+        body,
+        token_data,
+        cfg,
+        timeout=(5, 10),
+    )
+    if models_resp.status_code != 200:
+        return [], token_data, f"fetchAvailableModels HTTP {models_resp.status_code}"
+    raw_models = models_resp.json().get("models") or {}
+    parsed_groups = _aggregate_models_to_groups(raw_models)
+    if not parsed_groups:
+        return [], token_data, "未返回任何模型配额组"
+    return parsed_groups, token_data, ""
 
 
 def _localize_group_name(name: str) -> str:
@@ -879,8 +1076,12 @@ def _offline_fallback(
     return snap
 
 
-def fetch_quota_snapshot(cfg: PetConfig, cache_file: Path = QUOTA_CACHE_FILE) -> QuotaSnapshot:
-    """获取当前 Antigravity 模型剩余额度快照；断网时优先展示上次真实缓存。"""
+def fetch_quota_snapshot(
+    cfg: PetConfig,
+    cache_file: Path = QUOTA_CACHE_FILE,
+    force_refresh_meta: bool = False,
+) -> QuotaSnapshot:
+    """获取当前 Antigravity 模型剩余额度快照；默认复用长连接并跳过重复元数据查询实现单请求极速同步。"""
     if cfg.quota_source == "demo":
         return build_demo_snapshot()
 
@@ -904,37 +1105,58 @@ def fetch_quota_snapshot(cfg: PetConfig, cache_file: Path = QUOTA_CACHE_FILE) ->
     except Exception as exc:
         return _offline_fallback(str(exc), cache_file)
 
-    access_token = token_data["access_token"]
-    proxies = _build_proxies(cfg)
     headers = {
-        "Authorization": f"Bearer {access_token}",
+        "Authorization": f"Bearer {token_data['access_token']}",
         "Content-Type": "application/json",
         # 与 Antigravity 2.32.x Hub 一致的端点与 User-Agent，确保同时返回 Gemini / Claude+GPT / Argon 真实余量
         "User-Agent": "antigravity/hub/2.32.1",
     }
 
     last_error = ""
-    for base in CLOUD_CODE_BASES:
-        try:
-            load_resp = requests.post(
-                f"{base}/v1internal:loadCodeAssist",
-                headers=headers,
-                json={"metadata": {"ideType": "ANTIGRAVITY"}},
-                proxies=proxies,
-                timeout=6,
-            )
-            if load_resp.status_code == 401 and token_data.get("refresh_token"):
-                token_data = refresh_access_token(token_data, cfg)
-                access_token = token_data["access_token"]
-                headers["Authorization"] = f"Bearer {access_token}"
-                load_resp = requests.post(
-                    f"{base}/v1internal:loadCodeAssist",
-                    headers=headers,
-                    json={"metadata": {"ideType": "ANTIGRAVITY"}},
-                    proxies=proxies,
-                    timeout=6,
-                )
 
+    # 快速通道：命中未过期账号元信息缓存时，直发 1 次 retrieveUserQuotaSummary（跳过 loadCodeAssist 与 userinfo）
+    cached_meta = None if force_refresh_meta else _get_cached_account_meta(token_data)
+    if cached_meta is not None:
+        cached_pid, cached_tier, cached_base = cached_meta
+        try:
+            parsed_groups, token_data, err = _query_quota_groups(
+                cached_base, cached_pid, headers, token_data, cfg
+            )
+            if parsed_groups:
+                snapshot = QuotaSnapshot(
+                    source_name="Google Cloud Code API",
+                    plan_tier=cached_tier.upper(),
+                    models=parsed_groups,
+                    is_demo=False,
+                    is_cached=False,
+                    is_offline=False,
+                )
+                save_quota_cache(snapshot, cache_file)
+                return snapshot
+            last_error = err
+        except Exception as exc:
+            last_error = str(exc)
+            # 明确的纯网络/代理断连无需再去打 loadCodeAssist 徒增等待，直接走离线降级
+            short_msg, _ = summarize_network_error(last_error)
+            if short_msg in ("未联网", "代理未连接", "网络超时"):
+                return _offline_fallback(last_error, cache_file)
+
+    # 常规/自愈通道：首次同步、元信息过期或缓存失效时查询 loadCodeAssist 并更新持久化缓存
+    bases = list(CLOUD_CODE_BASES)
+    if cached_meta is not None and cached_meta[2] in bases:
+        bases.remove(cached_meta[2])
+        bases.insert(0, cached_meta[2])
+
+    for base in bases:
+        try:
+            load_resp, token_data = _post_with_auto_reauth(
+                f"{base}/v1internal:loadCodeAssist",
+                headers,
+                {"metadata": {"ideType": "ANTIGRAVITY"}},
+                token_data,
+                cfg,
+                timeout=(5, 10),
+            )
             if load_resp.status_code != 200:
                 last_error = f"loadCodeAssist HTTP {load_resp.status_code}"
                 continue
@@ -943,44 +1165,21 @@ def fetch_quota_snapshot(cfg: PetConfig, cache_file: Path = QUOTA_CACHE_FILE) ->
             proj_val = assist.get("cloudaicompanionProject")
             project_id = proj_val if isinstance(proj_val, str) else (proj_val or {}).get("id", "")
             tier_obj = assist.get("paidTier") or assist.get("currentTier") or {}
-            plan_tier = (
+            plan_tier = str(
                 tier_obj if isinstance(tier_obj, str) else tier_obj.get("displayName") or tier_obj.get("id") or "FREE"
+            ).upper()
+
+            parsed_groups, token_data, err = _query_quota_groups(
+                base, project_id, headers, token_data, cfg
             )
-
-            parsed_groups: list[ModelQuota] = []
-            summary_resp = requests.post(
-                f"{base}/v1internal:retrieveUserQuotaSummary",
-                headers=headers,
-                json={"project": project_id} if project_id else {},
-                proxies=proxies,
-                timeout=8,
-            )
-            if summary_resp.status_code == 200:
-                parsed_groups = parse_quota_summary_groups(summary_resp.json())
-
             if not parsed_groups:
-                models_resp = requests.post(
-                    f"{base}/v1internal:fetchAvailableModels",
-                    headers=headers,
-                    json={"project": project_id} if project_id else {},
-                    proxies=proxies,
-                    timeout=8,
-                )
-                if models_resp.status_code != 200:
-                    last_error = f"fetchAvailableModels HTTP {models_resp.status_code}"
-                    continue
-                raw_models = models_resp.json().get("models") or {}
-                parsed_groups = _aggregate_models_to_groups(raw_models)
-
-            if not parsed_groups:
-                last_error = "未返回任何模型配额组"
+                last_error = err
                 continue
 
-            email = _fetch_userinfo(access_token, cfg)
+            token_data = _persist_account_meta(token_data, project_id, plan_tier, base)
             snapshot = QuotaSnapshot(
                 source_name="Google Cloud Code API",
-                account_email=email,
-                plan_tier=str(plan_tier).upper(),
+                plan_tier=plan_tier,
                 models=parsed_groups,
                 is_demo=False,
                 is_cached=False,

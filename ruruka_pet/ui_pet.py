@@ -36,7 +36,6 @@ from PyQt6.QtGui import (
     QPen,
     QPixmap,
     QRadialGradient,
-    QTransform,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -240,7 +239,7 @@ class MagicParticle:
 
 
 class RurukaCanvas(QWidget):
-    """露露卡 3D 感透明立体绘制区：3D 透视呼吸摇曳、鼠标视差、立体投影与前后环绕粒子。"""
+    """露露卡 2D 透明立绘绘制区：轻盈浮动呼吸、脚下旋转魔法阵与紫金星芒粒子。"""
 
     clicked = pyqtSignal()
     double_clicked = pyqtSignal()
@@ -261,10 +260,6 @@ class RurukaCanvas(QWidget):
         self.hovered = False
         self._phase = 0.0
         self._circle_angle = 0.0
-        self._tilt_x = 0.0
-        self._tilt_y = 0.0
-        self._target_tilt_x = 0.0
-        self._target_tilt_y = 0.0
         self._particles: list[MagicParticle] = []
         self._drag_origin_global: QPoint | None = None
         self._dragging = False
@@ -285,11 +280,7 @@ class RurukaCanvas(QWidget):
             return
         if self.hovered or self._dragging:
             interval = 33  # ~30 FPS 悬停/拖拽顺滑响应
-        elif (
-            self.cfg.render_style == "2d"
-            and not self.cfg.show_particles
-            and not self.cfg.show_magic_circle
-        ):
+        elif not self.cfg.show_particles and not self.cfg.show_magic_circle:
             interval = 75  # ~13 FPS 静态2D省电待机
         else:
             interval = 55  # ~18 FPS 常规省电呼吸
@@ -355,16 +346,6 @@ class RurukaCanvas(QWidget):
 
         self._phase += 0.07 * step
         self._circle_angle = (self._circle_angle + 0.6 * step) % 360.0
-
-        # 平滑插值 3D 鼠标视差 + 待机微幅空间呼吸摇曳
-        if self.cfg.render_style != "2d":
-            idle_yaw = math.sin(self._phase * 0.45) * 4.0
-            idle_pitch = math.cos(self._phase * 0.35) * 1.8
-            goal_y = (self._target_tilt_y if self.hovered else 0.0) + idle_yaw
-            goal_x = (self._target_tilt_x if self.hovered else 0.0) + idle_pitch
-            lerp = min(1.0, 0.14 * step)
-            self._tilt_y += (goal_y - self._tilt_y) * lerp
-            self._tilt_x += (goal_x - self._tilt_x) * lerp
 
         if self.cfg.show_particles:
             if len(self._particles) < 16 and random.random() < min(0.6, 0.25 * step):
@@ -439,7 +420,7 @@ class RurukaCanvas(QWidget):
             if math.sin(p.angle) < 0:
                 self._paint_particle(painter, cx, p)
 
-        # 4. 3D 透视变换绘制露露卡本体（直接从高分辨率原图采样以保持 3D 细节锐利）
+        # 4. 绘制露露卡 2D 高清透明立绘（启用按 DPR 缓存的平滑缩放）
         key, pm = self._active_key_and_pixmap()
         if pm is not None:
             max_h = int(h * 0.88)
@@ -459,32 +440,19 @@ class RurukaCanvas(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(QRectF(w * 0.13, h * 0.12 + bob, w * 0.74, h * 0.72))
 
-            painter.save()
-            if self.cfg.render_style != "2d":
-                center_x = px + tw / 2.0
-                center_y = py + th / 2.0
-                t = QTransform()
-                t.translate(center_x, center_y)
-                t.rotate(self._tilt_y, Qt.Axis.YAxis)
-                t.rotate(self._tilt_x, Qt.Axis.XAxis)
-                t.translate(-center_x, -center_y)
-                painter.setTransform(t, combine=True)
-                painter.drawPixmap(QRectF(px, py, tw, th), pm, QRectF(pm.rect()))
-            else:
-                dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
-                cache_key = (key, tw, th, dpr)
-                scaled = self._scaled_cache.get(cache_key)
-                if scaled is None:
-                    scaled = pm.scaled(
-                        max(1, int(round(tw * dpr))),
-                        max(1, int(round(th * dpr))),
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                    scaled.setDevicePixelRatio(dpr)
-                    self._scaled_cache[cache_key] = scaled
-                painter.drawPixmap(QPoint(int(round(px)), int(round(py))), scaled)
-            painter.restore()
+            dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+            cache_key = (key, tw, th, dpr)
+            scaled = self._scaled_cache.get(cache_key)
+            if scaled is None:
+                scaled = pm.scaled(
+                    max(1, int(round(tw * dpr))),
+                    max(1, int(round(th * dpr))),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                scaled.setDevicePixelRatio(dpr)
+                self._scaled_cache[cache_key] = scaled
+            painter.drawPixmap(QPoint(int(round(px)), int(round(py))), scaled)
         else:
             painter.setBrush(QColor(34, 22, 60, 220))
             painter.setPen(QPen(QColor(225, 185, 95), 2))
@@ -598,11 +566,6 @@ class RurukaCanvas(QWidget):
             self.context_requested.emit(event.globalPosition().toPoint())
 
     def mouseMoveEvent(self, event: Any) -> None:  # noqa: N802
-        pos = event.position()
-        nx = (pos.x() / max(1, self.width()) - 0.5) * 2.0
-        ny = (pos.y() / max(1, self.height()) - 0.5) * 2.0
-        self._target_tilt_y = max(-1.0, min(1.0, nx)) * 11.0
-        self._target_tilt_x = max(-1.0, min(1.0, -ny)) * 7.0
         if (
             not self.cfg.lock_position
             and self._drag_origin_global is not None
@@ -1174,14 +1137,6 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(7)
 
-        self.style_combo = QComboBox()
-        self.style_combo.addItem("3D 立体模型", "3d")
-        self.style_combo.addItem("2D 萌系画风", "2d")
-        style_idx = self.style_combo.findData(self.cfg.render_style)
-        if style_idx >= 0:
-            self.style_combo.setCurrentIndex(style_idx)
-        form.addRow("角色风格:", self.style_combo)
-
         scale_row = QHBoxLayout()
         self.scale_slider = QSlider(Qt.Orientation.Horizontal)
         self.scale_slider.setRange(70, 140)
@@ -1407,7 +1362,6 @@ class SettingsDialog(QDialog):
             self._preview_player.speak(STARTUP_GREETING_JA, event="startup", force=True)
 
     def _apply_and_close(self) -> None:
-        self.cfg.render_style = str(self.style_combo.currentData() or "3d")
         self.cfg.pet_scale = round(self.scale_slider.value() / 100.0, 2)
         self.cfg.refresh_interval_sec = int(self.interval_combo.currentData() or 60)
         self.cfg.always_on_top = self.chk_ontop.isChecked()
@@ -1450,7 +1404,7 @@ class RurukaPetWindow(QWidget):
     def __init__(self, cfg: PetConfig) -> None:
         super().__init__()
         self.cfg = cfg
-        self.sprite_paths = ensure_sprites(self.cfg.render_style)
+        self.sprite_paths = ensure_sprites()
         self._quota_thread: threading.Thread | None = None
         self._quota_worker: QuotaWorker | None = None
         self._settings_dlg: SettingsDialog | None = None
@@ -1842,13 +1796,6 @@ class RurukaPetWindow(QWidget):
         act_dock.triggered.connect(self._toggle_quota_dock)
         menu.addAction(act_dock)
 
-        act_style = QAction(
-            "🎨 切换为 2D 萌系画风" if self.cfg.render_style != "2d" else "🧊 切换为 3D 立体模型",
-            menu,
-        )
-        act_style.triggered.connect(self._toggle_render_style)
-        menu.addAction(act_style)
-
         act_lock = QAction(
             "🔓 解锁桌宠位置" if self.cfg.lock_position else "🔒 锁定桌宠位置",
             menu,
@@ -1915,17 +1862,6 @@ class RurukaPetWindow(QWidget):
     def _show_context_menu(self, global_pos: QPoint) -> None:
         menu = self._build_menu()
         menu.exec(global_pos)
-
-    def _toggle_render_style(self) -> None:
-        self.cfg.render_style = "2d" if self.cfg.render_style != "2d" else "3d"
-        self.cfg.card_mode = False
-        save_config(self.cfg)
-        self.sprite_paths = ensure_sprites(self.cfg.render_style)
-        self.canvas.update_sprites(self.sprite_paths)
-        self.canvas._update_timer_interval()
-        self._rebuild_tray_menu()
-        label = "2D 萌系画风" if self.cfg.render_style == "2d" else "3D 立体模型"
-        self.say(f"已切换为 {label}。", "idle", 3000)
 
     def _toggle_card_mode(self) -> None:
         self.cfg.card_mode = not self.cfg.card_mode
@@ -2014,8 +1950,6 @@ class RurukaPetWindow(QWidget):
     def _on_config_applied(self) -> None:
         self._apply_window_flags()
         self.show()
-        self.sprite_paths = ensure_sprites(self.cfg.render_style)
-        self.canvas.update_sprites(self.sprite_paths)
         self.canvas.set_scale(self.cfg.pet_scale)
         self.canvas._update_timer_interval()
         self.voice.apply_config(self.cfg)

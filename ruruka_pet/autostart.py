@@ -40,12 +40,8 @@ def ensure_app_icon(force: bool = False) -> Path | None:
     if ICON_PATH.exists() and not force:
         return ICON_PATH
 
-    candidates = [
-        PROJECT_ROOT / "assets" / "sprites" / "2d" / "ruruka_idle.png",
-        PROJECT_ROOT / "assets" / "sprites" / "3d" / "ruruka_idle.png",
-    ]
-    src = next((p for p in candidates if p.exists()), None)
-    if src is None:
+    src = PROJECT_ROOT / "assets" / "sprites" / "2d" / "ruruka_idle.png"
+    if not src.exists():
         return None
 
     try:

@@ -54,18 +54,17 @@ class PetTests(unittest.TestCase):
         cls._app = QApplication.instance() or QApplication(sys.argv)
 
     def test_sprites_transparent_rgba(self) -> None:
-        for style in ("3d", "2d"):
-            sprites = ensure_sprites(style)
-            for key in ("idle", "icecream", "thinking", "alert"):
-                self.assertIn(key, sprites)
-                path = Path(sprites[key])
-                self.assertTrue(path.exists())
-                with Image.open(path) as img:
-                    self.assertEqual(img.mode, "RGBA")
-                    for pt in ((0, 0), (img.width - 1, 0), (0, img.height - 1), (img.width - 1, img.height - 1)):
-                        self.assertEqual(img.getpixel(pt)[3], 0)
-            if "card" in sprites:
-                self.assertTrue(Path(sprites["card"]).exists())
+        sprites = ensure_sprites()
+        for key in ("idle", "icecream", "thinking", "alert"):
+            self.assertIn(key, sprites)
+            path = Path(sprites[key])
+            self.assertTrue(path.exists())
+            with Image.open(path) as img:
+                self.assertEqual(img.mode, "RGBA")
+                for pt in ((0, 0), (img.width - 1, 0), (0, img.height - 1), (img.width - 1, img.height - 1)):
+                    self.assertEqual(img.getpixel(pt)[3], 0)
+        if "card" in sprites:
+            self.assertTrue(Path(sprites["card"]).exists())
 
     def test_quota_helpers(self) -> None:
         self.assertEqual(infer_pool("claude-sonnet-4-5", "Claude Sonnet"), "Claude")
@@ -231,14 +230,9 @@ class PetTests(unittest.TestCase):
             self.assertFalse(win.cfg.hide_quota_dock)
             self.assertFalse(win.dock.isHidden())
 
-            # 2D / 3D 切换
-            self.assertEqual(win.cfg.render_style, "3d")
-            win._toggle_render_style()
-            self.assertEqual(win.cfg.render_style, "2d")
+            # 仅保留 2D 立绘模式（无 3D 切换入口）
             self.assertIn("2d", str(win.sprite_paths["idle"]))
-            win._toggle_render_style()
-            self.assertEqual(win.cfg.render_style, "3d")
-            self.assertIn("3d", str(win.sprite_paths["idle"]))
+            self.assertFalse(hasattr(win, "_toggle_render_style"))
 
             # 非模态打开精简设置弹窗
             win.open_settings()
@@ -250,7 +244,6 @@ class PetTests(unittest.TestCase):
 
     def test_slim_settings_dialog(self) -> None:
         cfg = PetConfig(
-            render_style="2d",
             pet_scale=1.1,
             refresh_interval_sec=180,
             always_on_top=False,
@@ -261,8 +254,9 @@ class PetTests(unittest.TestCase):
         with patch("ruruka_pet.ui_pet.is_windows_autostart_enabled", return_value=False):
             dlg = SettingsDialog(cfg)
 
-        # 单页极简设计：没有 TabWidget，且移除了多余的 AI TTS / UDP / 数据源控件
+        # 单页极简设计：没有 TabWidget，且移除了多余的 3D 切换 / AI TTS / UDP / 数据源控件
         self.assertEqual(dlg.findChildren(QTabWidget), [])
+        self.assertFalse(hasattr(dlg, "style_combo"))
         self.assertFalse(hasattr(dlg, "voice_engine_combo"))
         self.assertFalse(hasattr(dlg, "voice_speaker_combo"))
         self.assertFalse(hasattr(dlg, "udp_spin"))
@@ -273,7 +267,6 @@ class PetTests(unittest.TestCase):
         dlg._toggle_advanced()
         self.assertFalse(dlg.advanced_box.isHidden())
 
-        self.assertEqual(dlg.style_combo.currentData(), "2d")
         self.assertEqual(dlg.scale_slider.value(), 110)
         self.assertEqual(dlg.interval_combo.currentData(), 180)
         self.assertTrue(dlg.chk_lock_pos.isChecked())
@@ -303,7 +296,6 @@ class PetTests(unittest.TestCase):
             quota_source="demo",
             enable_udp_listener=False,
             voice_enabled=False,
-            render_style="2d",
             lock_position=True,
         )
         with patch("ruruka_pet.ui_pet.save_config"):

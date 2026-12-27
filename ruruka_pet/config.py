@@ -33,7 +33,6 @@ class PetConfig:
     enable_udp_listener: bool = True
     window_x: int | None = None
     window_y: int | None = None
-    render_style: str = "3d"  # "3d" | "2d"
     card_mode: bool = False  # False=Q版动态立绘, True=精美立绘卡片
     voice_enabled: bool = True
     voice_engine: str = "custom"  # custom(仅动画原声语音包) | auto(原声优先->Edge->Win) | edge | windows

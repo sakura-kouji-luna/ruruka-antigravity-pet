@@ -7,7 +7,6 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter
 
 RAW_DIR = Path(__file__).resolve().parent.parent / "assets" / "raw"
-RAW_3D_DIR = Path(__file__).resolve().parent.parent / "assets" / "raw_3d"
 SPRITES_DIR = Path(__file__).resolve().parent.parent / "assets" / "sprites"
 
 
@@ -112,18 +111,14 @@ def build_tarot_card_sprite(src_path: Path, dst_path: Path, target_height: int =
     return dst_path
 
 
-def ensure_sprites(style: str = "3d") -> dict[str, Path]:
-    """确保指定风格（3d 或 2d）的精灵图已处理就绪并返回路径映射。"""
-    normalized = "2d" if str(style).lower() == "2d" else "3d"
-    style_out_dir = SPRITES_DIR / normalized
+def ensure_sprites() -> dict[str, Path]:
+    """确保 2D 透明精灵图已处理就绪并返回路径映射。"""
+    style_out_dir = SPRITES_DIR / "2d"
     style_out_dir.mkdir(parents=True, exist_ok=True)
     result: dict[str, Path] = {}
 
     for mood in ("idle", "icecream", "thinking", "alert"):
-        if normalized == "3d" and (RAW_3D_DIR / f"ruruka_{mood}.png").exists():
-            raw_file = RAW_3D_DIR / f"ruruka_{mood}.png"
-        else:
-            raw_file = RAW_DIR / f"ruruka_{mood}.png"
+        raw_file = RAW_DIR / f"ruruka_{mood}.png"
         dst_file = style_out_dir / f"ruruka_{mood}.png"
         if raw_file.exists() and (
             not dst_file.exists() or raw_file.stat().st_mtime > dst_file.stat().st_mtime

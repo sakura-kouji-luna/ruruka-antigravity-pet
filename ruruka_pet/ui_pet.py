@@ -586,6 +586,7 @@ class RurukaCanvas(QWidget):
         for p in self._particles:
             if math.sin(p.angle) < 0:
                 self._paint_particle(painter, cx, p, dpr)
+        painter.setOpacity(1.0)
 
         # 4. 背后体积光晕贴图 + 露露卡 2D 高清透明立绘（均为 1:1 DPR 预缓存高速贴图）
         key, pm = self._active_key_and_pixmap()
@@ -644,6 +645,7 @@ class RurukaCanvas(QWidget):
         half_h = (spr.height() / dpr) / 2.0
         painter.setOpacity(max(0.0, min(1.0, opacity)))
         painter.drawPixmap(QPoint(int(round(px - half_w)), int(round(py - half_h))), spr)
+        painter.setOpacity(1.0)
 
     @staticmethod
     def _draw_four_point_star(painter: QPainter, x: float, y: float, r: float) -> None:

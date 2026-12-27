@@ -16,7 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PIL import Image
 from PyQt6.QtCore import QPoint, QPointF, Qt
-from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtGui import QColor, QImage, QMouseEvent
 from PyQt6.QtWidgets import QApplication, QTabWidget
 
 from ruruka_pet.autostart import (
@@ -41,7 +41,7 @@ from ruruka_pet.quota_api import (
     summarize_network_error,
 )
 from ruruka_pet.sprite_processor import ensure_sprites
-from ruruka_pet.ui_pet import RurukaPetWindow, SettingsDialog
+from ruruka_pet.ui_pet import MagicParticle, RurukaPetWindow, SettingsDialog
 from ruruka_pet.voice import (
     VoiceClipSelection,
     find_custom_voice_file,
@@ -351,6 +351,26 @@ class PetTests(unittest.TestCase):
             self.assertGreater(len(win.canvas._glow_cache), 0)
             self.assertGreater(len(win.canvas._shadow_cache), 0)
             self.assertGreater(len(win.canvas._magic_circle_cache), 0)
+
+            # 防回归：存在极低透明度的背面粒子时，露露卡本体仍必须保持完全不透明（不透明闪烁）
+            win.canvas._particles = [
+                MagicParticle(
+                    angle=-1.5,  # sin(angle) < 0 -> 背面粒子
+                    radius_x=40.0,
+                    y_offset=160.0,
+                    angular_speed=0.03,
+                    vy=-0.5,
+                    life=1.0,
+                    max_life=60.0,  # 极低 opacity
+                    size=5.0,
+                    kind="star",
+                    hue=QColor(255, 250, 236, 235),
+                )
+            ]
+            img = QImage(win.canvas.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(0)
+            win.canvas.render(img)
+            self.assertEqual(img.pixelColor(win.canvas.width() // 2, win.canvas.height() // 2).alpha(), 255)
 
             # 锁定位置时拖拽不移动窗口
             drag_moves: list[QPoint] = []

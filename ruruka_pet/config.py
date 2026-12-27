@@ -11,6 +11,18 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 TOKEN_FILE = CONFIG_DIR / "oauth_token.json"
 QUOTA_CACHE_FILE = CONFIG_DIR / "quota_cache.json"
 
+VALID_ANIMATION_FPS = (30, 60, 90)
+DEFAULT_ANIMATION_FPS = 60
+
+
+def normalize_animation_fps(value: object) -> int:
+    """将动画帧率规范化为支持的档位（30 / 60 / 90 FPS），默认 60 FPS。"""
+    try:
+        fps = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DEFAULT_ANIMATION_FPS
+    return fps if fps in VALID_ANIMATION_FPS else DEFAULT_ANIMATION_FPS
+
 
 @dataclass
 class PetConfig:
@@ -20,6 +32,7 @@ class PetConfig:
     refresh_interval_sec: int = 60
     always_on_top: bool = True
     pet_scale: float = 1.0
+    animation_fps: int = DEFAULT_ANIMATION_FPS  # 30 | 60 | 90
     show_particles: bool = True
     show_magic_circle: bool = True
     show_all_models: bool = False
@@ -51,6 +64,7 @@ def load_config() -> PetConfig:
         raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         defaults = asdict(PetConfig())
         merged = {k: raw.get(k, v) for k, v in defaults.items()}
+        merged["animation_fps"] = normalize_animation_fps(merged.get("animation_fps"))
         return PetConfig(**merged)
     except Exception:
         return PetConfig()

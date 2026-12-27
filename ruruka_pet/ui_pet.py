@@ -72,7 +72,7 @@ from .character import (
     MoodState,
     pick_quote,
 )
-from .config import CONFIG_DIR, PetConfig, save_config
+from .config import CONFIG_DIR, VALID_ANIMATION_FPS, PetConfig, normalize_animation_fps, save_config
 from .quota_api import (
     ModelQuota,
     QuotaBucket,
@@ -272,21 +272,18 @@ class RurukaCanvas(QWidget):
         self._apply_size()
 
         self._anim_timer = QTimer(self)
+        self._anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._anim_timer.timeout.connect(self._tick)
         self._update_timer_interval()
 
     def _update_timer_interval(self) -> None:
-        """按交互状态与可见性动态调节帧率：隐藏停帧、待机省电、悬停顺滑。"""
+        """按用户设定的动画帧率（30 / 60 / 90 FPS）更新定时器，隐藏时自动停帧省电。"""
         if not self.isVisible():
             if self._anim_timer.isActive():
                 self._anim_timer.stop()
             return
-        if self.hovered or self._dragging:
-            interval = 33  # ~30 FPS 悬停/拖拽顺滑响应
-        elif not self.cfg.show_particles and not self.cfg.show_magic_circle:
-            interval = 75  # ~13 FPS 静态2D省电待机
-        else:
-            interval = 55  # ~18 FPS 常规省电呼吸
+        fps = normalize_animation_fps(self.cfg.animation_fps)
+        interval = max(1, 1000 // fps)  # 30->33ms, 60->16ms, 90->11ms
         if self._anim_timer.interval() != interval or not self._anim_timer.isActive():
             self._anim_timer.start(interval)
 
@@ -343,7 +340,7 @@ class RurukaCanvas(QWidget):
 
     def _tick(self) -> None:
         now = time.monotonic()
-        dt = max(0.016, min(0.12, now - self._last_tick))
+        dt = max(0.004, min(0.12, now - self._last_tick))
         self._last_tick = now
         step = dt / 0.033
 
@@ -1200,6 +1197,16 @@ class SettingsDialog(QDialog):
         scale_row.addWidget(self.scale_val_lbl)
         form.addRow("桌宠大小:", scale_row)
 
+        self.fps_combo = QComboBox()
+        fps_labels = {30: "30 FPS（省电）", 60: "60 FPS（默认）", 90: "90 FPS（极顺滑）"}
+        for fps_val in VALID_ANIMATION_FPS:
+            self.fps_combo.addItem(fps_labels[fps_val], fps_val)
+        cur_fps = normalize_animation_fps(self.cfg.animation_fps)
+        fps_idx = self.fps_combo.findData(cur_fps)
+        if fps_idx >= 0:
+            self.fps_combo.setCurrentIndex(fps_idx)
+        form.addRow("动画帧率:", self.fps_combo)
+
         self.interval_combo = QComboBox()
         presets = [(60, "每 1 分钟"), (180, "每 3 分钟"), (300, "每 5 分钟"), (600, "每 10 分钟")]
         cur_sec = max(15, int(self.cfg.refresh_interval_sec))
@@ -1413,6 +1420,7 @@ class SettingsDialog(QDialog):
 
     def _apply_and_close(self) -> None:
         self.cfg.pet_scale = round(self.scale_slider.value() / 100.0, 2)
+        self.cfg.animation_fps = normalize_animation_fps(self.fps_combo.currentData())
         self.cfg.refresh_interval_sec = int(self.interval_combo.currentData() or 60)
         self.cfg.always_on_top = self.chk_ontop.isChecked()
         effects_on = self.chk_effects.isChecked()

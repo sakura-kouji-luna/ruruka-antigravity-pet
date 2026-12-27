@@ -271,6 +271,8 @@ class PetTests(unittest.TestCase):
         self.assertFalse(dlg.advanced_box.isHidden())
 
         self.assertEqual(dlg.scale_slider.value(), 110)
+        self.assertEqual([dlg.fps_combo.itemData(i) for i in range(dlg.fps_combo.count())], [30, 60, 90])
+        self.assertEqual(dlg.fps_combo.currentData(), 60)
         self.assertEqual(dlg.interval_combo.currentData(), 180)
         self.assertTrue(dlg.chk_lock_pos.isChecked())
         self.assertEqual(dlg.voice_volume_slider.value(), 45)
@@ -280,6 +282,7 @@ class PetTests(unittest.TestCase):
             patch("ruruka_pet.ui_pet.set_windows_autostart") as m_auto,
         ):
             dlg.scale_slider.setValue(90)
+            dlg.fps_combo.setCurrentIndex(dlg.fps_combo.findData(90))
             dlg.interval_combo.setCurrentIndex(dlg.interval_combo.findData(300))
             dlg.chk_effects.setChecked(False)
             dlg.chk_autostart.setChecked(True)
@@ -288,6 +291,7 @@ class PetTests(unittest.TestCase):
             m_auto.assert_called_once_with(True)
 
         self.assertEqual(cfg.pet_scale, 0.9)
+        self.assertEqual(cfg.animation_fps, 90)
         self.assertEqual(cfg.refresh_interval_sec, 300)
         self.assertFalse(cfg.show_magic_circle)
         self.assertFalse(cfg.show_particles)
@@ -306,6 +310,14 @@ class PetTests(unittest.TestCase):
             win.show()
             self._app.processEvents()
             self.assertTrue(win.canvas._anim_timer.isActive())
+            self.assertEqual(win.canvas._anim_timer.timerType(), Qt.TimerType.PreciseTimer)
+            self.assertEqual(win.cfg.animation_fps, 60)
+            self.assertEqual(win.canvas._anim_timer.interval(), 16)
+
+            for fps, expected_ms in ((30, 33), (60, 16), (90, 11)):
+                win.cfg.animation_fps = fps
+                win.canvas._update_timer_interval()
+                self.assertEqual(win.canvas._anim_timer.interval(), expected_ms)
 
             # 2D 模式下绘制后应写入缩放缓存
             win.canvas.repaint()

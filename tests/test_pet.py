@@ -132,6 +132,8 @@ class PetTests(unittest.TestCase):
         self.assertEqual(short, "代理未连接")
         short2, _ = summarize_network_error("Failed to establish a new connection: [Errno 11001] getaddrinfo failed")
         self.assertEqual(short2, "未联网")
+        short3, _ = summarize_network_error("未配置 OAuth 客户端凭据，请在 ~/.ruruka_pet/oauth_client.json 中填写")
+        self.assertEqual(short3, "缺少 OAuth 配置")
 
         with tempfile.TemporaryDirectory() as td:
             cache_file = Path(td) / "quota_cache.json"
@@ -653,6 +655,34 @@ class PetTests(unittest.TestCase):
         self.assertTrue(changed)
         self.assertTrue(just_reset)
         self.assertEqual(snap.models[0].buckets[0].reset_countdown, "即将重置")
+
+    def test_reimport_preserves_existing_oauth_client(self) -> None:
+        from ruruka_pet.quota_api import import_local_antigravity_token
+
+        existing_tok = {
+            "access_token": "old-at",
+            "refresh_token": "old-rt",
+            "client_id": "keep-cid",
+            "client_secret": "keep-csec",
+            "expires_at": time.time() + 3600,
+        }
+        future_iso = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        raw_win_cred = json.dumps(
+            {"access_token": "fresh-at", "refresh_token": "fresh-rt", "expiry": future_iso}
+        )
+        saved: list[dict[str, object]] = []
+        cfg = PetConfig(quota_source="auto", enable_udp_listener=False, voice_enabled=False)
+        with (
+            patch("ruruka_pet.quota_api.load_saved_token", return_value=existing_tok),
+            patch("ruruka_pet.quota_api._read_windows_credential", return_value=raw_win_cred),
+            patch("ruruka_pet.quota_api._resolve_oauth_client", return_value=("", "")),
+            patch("ruruka_pet.quota_api.save_token", side_effect=saved.append),
+        ):
+            res = import_local_antigravity_token(cfg)
+        self.assertEqual(res["client_id"], "keep-cid")
+        self.assertEqual(res["client_secret"], "keep-csec")
+        self.assertEqual(res["access_token"], "fresh-at")
+        self.assertEqual(len(saved), 1)
 
 
 if __name__ == "__main__":

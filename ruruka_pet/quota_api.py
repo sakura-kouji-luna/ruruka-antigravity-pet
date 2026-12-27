@@ -344,6 +344,8 @@ def summarize_network_error(raw_err: str) -> tuple[str, str]:
     """将冗长的 requests/HTTP 底层异常归类为简短中文状态，避免撑爆桌宠底栏。"""
     detail = str(raw_err or "").strip()
     low = detail.lower()
+    if "未配置 oauth" in low or "oauth_client.json" in low:
+        return "缺少 OAuth 配置", detail
     if "proxyerror" in low or "unable to connect to proxy" in low or "cannot connect to proxy" in low:
         return "代理未连接", detail
     if any(k in low for k in ("timed out", "timeout", "readtimeout", "connecttimeout")):
@@ -741,8 +743,26 @@ def _read_windows_credential(target_name: str) -> str | None:
         return None
 
 
+def _parse_token_expiry(tok: dict[str, Any]) -> float:
+    """解析本机凭据中的过期时间戳（支持 Unix 秒/毫秒或 ISO-8601 字符串）。"""
+    raw = tok.get("expires_at") or tok.get("expiry") or tok.get("expiry_date")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val / 1000.0 if val > 1e12 else val
+    if isinstance(raw, str) and raw.strip():
+        try:
+            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            pass
+    return time.time() + 300 if tok.get("access_token") else 0.0
+
+
 def import_local_antigravity_token(cfg: PetConfig) -> dict[str, Any]:
     """尝试从本机 Antigravity IDE 或 agy CLI 导入已登录凭据并持久化。"""
+    existing = load_saved_token() or {}
     # 1. 检查 ~/.gemini/antigravity-cli/antigravity-oauth-token 或 Windows Credential Manager
     raw_cli_candidates: list[str] = []
     cli_token_file = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
@@ -755,26 +775,33 @@ def import_local_antigravity_token(cfg: PetConfig) -> dict[str, Any]:
     if win_cred:
         raw_cli_candidates.append(win_cred)
 
+    last_import_err: Exception | None = None
     for raw in raw_cli_candidates:
         try:
             parsed = json.loads(raw)
             tok = parsed.get("token") or parsed
             if tok.get("access_token") or tok.get("refresh_token"):
                 cid, csec = _resolve_oauth_client(tok)
+                if not cid:
+                    cid = str(existing.get("client_id") or "").strip()
+                if not csec:
+                    csec = str(existing.get("client_secret") or "").strip()
+                expires_at = _parse_token_expiry(tok)
                 token_data = {
                     "access_token": tok.get("access_token", ""),
                     "refresh_token": tok.get("refresh_token", ""),
-                    "expires_at": time.time() + 300 if tok.get("access_token") else 0,
+                    "expires_at": expires_at,
                     "client_id": cid,
                     "client_secret": csec,
                     "source": "agy_cli_import",
                 }
-                if not token_data["access_token"] and token_data["refresh_token"]:
+                if (not token_data["access_token"] or expires_at <= time.time() + 90) and token_data["refresh_token"]:
                     token_data = refresh_access_token(token_data, cfg)
                 else:
                     save_token(token_data)
                 return token_data
-        except Exception:
+        except Exception as exc:
+            last_import_err = exc
             continue
 
     # 2. 检查 Antigravity IDE state.vscdb（只读拷贝，不锁库）
@@ -806,7 +833,7 @@ def import_local_antigravity_token(cfg: PetConfig) -> dict[str, Any]:
                 if refresh_bytes:
                     refresh_token = refresh_bytes.decode("utf-8", errors="ignore").strip()
                     if refresh_token:
-                        cid, csec = _resolve_oauth_client()
+                        cid, csec = _resolve_oauth_client(existing)
                         token_data = {
                             "access_token": "",
                             "refresh_token": refresh_token,
@@ -816,11 +843,14 @@ def import_local_antigravity_token(cfg: PetConfig) -> dict[str, Any]:
                             "source": "antigravity_ide_import",
                         }
                         return refresh_access_token(token_data, cfg)
-        except Exception:
+        except Exception as exc:
+            last_import_err = exc
             continue
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    if last_import_err is not None:
+        raise RuntimeError(f"导入本机凭据失败：{last_import_err}")
     raise RuntimeError("未检测到本机已登录的 Antigravity IDE 或 agy CLI 凭据，请使用 Google 账号登录。")
 
 

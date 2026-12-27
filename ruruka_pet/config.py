@@ -54,6 +54,8 @@ class PetConfig:
     compact_single_group: bool = False  # False=展示全部精简模型组(推荐), True=仅看当前选中组
     hide_quota_dock: bool = False  # True=收起下方额度看板，仅保留露露卡立绘
     lock_position: bool = False  # True=锁定桌宠位置，防止鼠标误拖
+    roam_enabled: bool = True  # True=3分钟未操作鼠标时在桌面自由漫步（全屏视频/游戏自动暂停）
+    roam_idle_sec: int = 180  # 触发桌面漫步的闲置秒数（默认 3 分钟）
     quota_source: str = "auto"  # auto | google_oauth | local_import | demo
     proxy_url: str = ""
     use_system_proxy: bool = True

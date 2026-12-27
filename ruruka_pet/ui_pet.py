@@ -37,6 +37,7 @@ from PyQt6.QtGui import (
     QPen,
     QPixmap,
     QRadialGradient,
+    QTransform,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -97,6 +98,11 @@ from .quota_api import (
     summarize_network_error,
 )
 from .sprite_processor import ensure_sprites
+from .roaming import (
+    get_system_idle_seconds,
+    is_fullscreen_or_game_active,
+    should_allow_roaming,
+)
 from .voice import (
     RurukaVoicePlayer,
     ensure_voice_dirs,
@@ -263,7 +269,7 @@ class RurukaCanvas(QWidget):
         self.cfg = cfg
         self.sprite_paths = sprite_paths
         self.pixmaps: dict[str, QPixmap] = {}
-        self._scaled_cache: dict[tuple[str, int, int, float], QPixmap] = {}
+        self._scaled_cache: dict[tuple[str, int, int, float, bool], QPixmap] = {}
         self._glow_cache: dict[tuple[str, str, int, int, float], QPixmap] = {}
         self._shadow_cache: dict[tuple[int, int, int, float], QPixmap] = {}
         self._magic_circle_cache: dict[tuple[str, str, int, int, float, int], QPixmap] = {}
@@ -272,6 +278,8 @@ class RurukaCanvas(QWidget):
 
         self.mood: MoodState = "idle"
         self.hovered = False
+        self._roaming_running = False
+        self._facing_left = False
         self._phase = 0.0
         self._circle_angle = 0.0
         self._particles: list[MagicParticle] = []
@@ -344,6 +352,14 @@ class RurukaCanvas(QWidget):
     def set_mood(self, mood: MoodState) -> None:
         self.mood = mood
         self.update()
+
+    def set_roaming_motion(self, running: bool, facing_left: bool = False) -> None:
+        new_run = bool(running)
+        new_left = bool(facing_left) if new_run else False
+        if new_run != self._roaming_running or new_left != self._facing_left:
+            self._roaming_running = new_run
+            self._facing_left = new_left
+            self.update()
 
     def _active_key_and_pixmap(self) -> tuple[str, QPixmap | None]:
         if self.cfg.card_mode and "card" in self.pixmaps:
@@ -561,8 +577,11 @@ class RurukaCanvas(QWidget):
         outfit = self.cfg.pet_outfit
         cx, cy_circle = w / 2.0, h * 0.84
 
-        # 1. 角色浮动与高度差
-        bob = math.sin(self._phase) * 4.5
+        # 1. 角色浮动与高度差（漫步跑动时为轻快小碎步弹跳）
+        if self._roaming_running:
+            bob = -abs(math.sin(self._phase * 2.2)) * 8.5
+        else:
+            bob = math.sin(self._phase) * 4.5
         if self.hovered:
             bob -= 4.5
         bob_i = int(round(bob))
@@ -602,7 +621,8 @@ class RurukaCanvas(QWidget):
             px = int(round((w - tw) / 2.0))
             py = int(round((h - th) * 0.50)) + bob_i
 
-            cache_key = (key, tw, th, dpr)
+            flip_h = self._facing_left and self._roaming_running
+            cache_key = (key, tw, th, dpr, flip_h)
             scaled = self._scaled_cache.get(cache_key)
             if scaled is None:
                 scaled = pm.scaled(
@@ -611,6 +631,8 @@ class RurukaCanvas(QWidget):
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
+                if flip_h:
+                    scaled = scaled.transformed(QTransform().scale(-1.0, 1.0))
                 scaled.setDevicePixelRatio(dpr)
                 self._scaled_cache[cache_key] = scaled
             painter.drawPixmap(QPoint(px, py), scaled)
@@ -1446,11 +1468,15 @@ class SettingsDialog(QDialog):
         self.chk_effects.setChecked(self.cfg.show_magic_circle or self.cfg.show_particles)
         self.chk_lock_pos = QCheckBox("锁定位置（防误拖）")
         self.chk_lock_pos.setChecked(self.cfg.lock_position)
+        self.chk_roam = QCheckBox("闲置 3 分钟后桌面自由漫步")
+        self.chk_roam.setChecked(self.cfg.roam_enabled)
+        self.chk_roam.setToolTip("3 分钟未操作时露露卡会在桌面上到处跑；全屏看视频、打游戏或锁定位置时自动暂停")
 
         chk_grid.addWidget(self.chk_ontop, 0, 0)
         chk_grid.addWidget(self.chk_autostart, 0, 1)
         chk_grid.addWidget(self.chk_effects, 1, 0)
         chk_grid.addWidget(self.chk_lock_pos, 1, 1)
+        chk_grid.addWidget(self.chk_roam, 2, 0, 1, 2)
         appear_lay.addLayout(chk_grid)
         layout.addWidget(appear_card)
 
@@ -1570,6 +1596,7 @@ class SettingsDialog(QDialog):
         self.cfg.show_magic_circle = effects_on
         self.cfg.show_particles = effects_on
         self.cfg.lock_position = self.chk_lock_pos.isChecked()
+        self.cfg.roam_enabled = self.chk_roam.isChecked()
         self.cfg.voice_enabled = self.chk_voice_enabled.isChecked()
         self.cfg.voice_idle_enabled = False
         self.cfg.voice_volume = int(self.voice_volume_slider.value())
@@ -1608,6 +1635,13 @@ class RurukaPetWindow(QWidget):
         self._last_quota_sig: tuple[Any, ...] | None = None
         self._last_sync_monotonic: float = 0.0
         self._hidden_to_tray: bool = False
+        self._roam_active: bool = False
+        self._roam_target: QPoint | None = None
+        self._roam_pos_x: float = 0.0
+        self._roam_pos_y: float = 0.0
+        self._roam_pause_until: float = 0.0
+        self._roam_last_step: float = 0.0
+        self._roam_speed_px: float = 132.0
         self.voice = RurukaVoicePlayer(self.cfg, self)
 
         self._apply_window_flags()
@@ -1690,6 +1724,14 @@ class RurukaPetWindow(QWidget):
         self._countdown_timer = QTimer(self)
         self._countdown_timer.timeout.connect(self._on_countdown_tick)
         self._countdown_timer.start(60_000)
+
+        # 桌面闲置漫步状态巡检（1 Hz 极低开销，全屏视频/游戏自动暂停）与 30 FPS 平滑移动
+        self._roam_check_timer = QTimer(self)
+        self._roam_check_timer.timeout.connect(self._roam_check_tick)
+        self._roam_check_timer.start(1000)
+
+        self._roam_move_timer = QTimer(self)
+        self._roam_move_timer.timeout.connect(self._roam_move_step)
 
         # 可选 Antigravity UDP 生命周期联动监听
         self._udp_server = UdpEventServer(self.cfg.udp_port)
@@ -1860,12 +1902,15 @@ class RurukaPetWindow(QWidget):
         self.say(q.text, q.mood, duration_ms, ja_text=q.ja_text, voice_event=q.event, speak=True)
 
     def _on_pet_clicked(self) -> None:
+        self._stop_roaming()
         self._interact_with_voice("click", duration_ms=4800)
 
     def _on_feed_icecream(self) -> None:
+        self._stop_roaming()
         self._interact_with_voice("icecream", duration_ms=5500)
 
     def _on_drag_started(self) -> None:
+        self._stop_roaming()
         q = pick_quote("drag_start", self._current_pct())
         self.say(q.text, q.mood, 2500, ja_text=q.ja_text, voice_event=q.event, speak=False)
 
@@ -1926,6 +1971,118 @@ class RurukaPetWindow(QWidget):
             self._schedule_event_refresh(delay_ms=2000)
         elif ev == "idle":
             self._sync_mood_with_quota()
+
+    # ---------------- 桌面闲置 3 分钟自动漫步（全屏视频/游戏自动防打扰） ----------------
+
+    def _own_hwnd(self) -> int:
+        if os.name != "nt":
+            return 0
+        try:
+            return int(self.winId())
+        except Exception:
+            return 0
+
+    def _stop_roaming(self) -> None:
+        self._roam_active = False
+        self._roam_target = None
+        self._roam_pause_until = 0.0
+        if self._roam_move_timer.isActive():
+            self._roam_move_timer.stop()
+        self.canvas.set_roaming_motion(False, False)
+
+    def _pick_roam_target(self) -> QPoint | None:
+        screen = self.screen() or QApplication.primaryScreen()
+        if not screen:
+            return None
+        avail = screen.availableGeometry()
+        margin = 16
+        min_x = avail.left() + margin
+        max_x = max(min_x, avail.right() - self.width() - margin)
+        min_y = avail.top() + margin
+        max_y = max(min_y, avail.bottom() - self.height() - margin)
+
+        cur_x, cur_y = self.x(), self.y()
+        best = QPoint(random.randint(min_x, max_x), random.randint(min_y, max_y))
+        # 优先选择有一定移动距离的目标点，避免原地小幅度抖动
+        for _ in range(6):
+            cand = QPoint(random.randint(min_x, max_x), random.randint(min_y, max_y))
+            if math.hypot(cand.x() - cur_x, cand.y() - cur_y) >= 140.0:
+                best = cand
+                break
+        return best
+
+    def _roam_check_tick(self) -> None:
+        settings_open = bool(self._settings_dlg is not None and self._settings_dlg.isVisible())
+        idle_sec = get_system_idle_seconds()
+        fullscreen = is_fullscreen_or_game_active(self._own_hwnd())
+        allowed = should_allow_roaming(
+            roam_enabled=self.cfg.roam_enabled,
+            lock_position=self.cfg.lock_position,
+            is_visible=(not self._hidden_to_tray) and self.isVisible(),
+            is_dragging=self.canvas._dragging,
+            settings_open=settings_open,
+            idle_seconds=idle_sec,
+            idle_threshold_sec=max(10, int(self.cfg.roam_idle_sec)),
+            fullscreen_active=fullscreen,
+        )
+        if not allowed:
+            if self._roam_active or self._roam_move_timer.isActive():
+                self._stop_roaming()
+            return
+
+        now = time.monotonic()
+        if not self._roam_active:
+            self._roam_active = True
+            self._roam_pause_until = 0.0
+
+        if self._roam_move_timer.isActive():
+            return
+
+        if now < self._roam_pause_until:
+            return
+
+        target = self._pick_roam_target()
+        if target is None:
+            return
+        self._roam_target = target
+        self._roam_pos_x = float(self.x())
+        self._roam_pos_y = float(self.y())
+        self._roam_last_step = now
+        self._roam_speed_px = random.uniform(115.0, 155.0)
+        self.canvas.set_roaming_motion(True, facing_left=(target.x() < self.x()))
+        self._roam_move_timer.start(33)
+
+    def _roam_move_step(self) -> None:
+        if not self._roam_active or self._roam_target is None or self.cfg.lock_position or self.canvas._dragging:
+            self._stop_roaming()
+            return
+        # 实时检测是否动了鼠标，用户一回归立即刹车停稳
+        if get_system_idle_seconds() < 1.5:
+            self._stop_roaming()
+            return
+
+        now = time.monotonic()
+        dt = max(0.01, min(0.08, now - self._roam_last_step))
+        self._roam_last_step = now
+
+        dx = float(self._roam_target.x()) - self._roam_pos_x
+        dy = float(self._roam_target.y()) - self._roam_pos_y
+        dist = math.hypot(dx, dy)
+        step_dist = self._roam_speed_px * dt
+
+        if dist <= max(4.0, step_dist):
+            self.move(self._roam_target.x(), self._roam_target.y())
+            self._roam_target = None
+            self._roam_move_timer.stop()
+            self.canvas.set_roaming_motion(False, False)
+            self._roam_pause_until = now + random.uniform(3.5, 6.5)
+            return
+
+        ratio = step_dist / dist
+        self._roam_pos_x += dx * ratio
+        self._roam_pos_y += dy * ratio
+        self.canvas.set_roaming_motion(True, facing_left=(dx < -1.0))
+        self.move(int(round(self._roam_pos_x)), int(round(self._roam_pos_y)))
 
     # ---------------- 额度轮询（事件驱动 + 闲时降频 + 隐藏停刷） ----------------
 
@@ -2077,6 +2234,13 @@ class RurukaPetWindow(QWidget):
         act_lock.triggered.connect(self._toggle_lock_position)
         menu.addAction(act_lock)
 
+        act_roam = QAction(
+            "🏃 关闭闲置漫步" if self.cfg.roam_enabled else "🏃 开启闲置漫步",
+            menu,
+        )
+        act_roam.triggered.connect(self._toggle_roam_enabled)
+        menu.addAction(act_roam)
+
         act_ontop = QAction(
             "📌 取消始终置顶" if self.cfg.always_on_top else "📌 开启始终置顶",
             menu,
@@ -2121,12 +2285,29 @@ class RurukaPetWindow(QWidget):
 
     def _toggle_lock_position(self) -> None:
         self.cfg.lock_position = not self.cfg.lock_position
+        if self.cfg.lock_position:
+            self._stop_roaming()
         save_config(self.cfg)
         self._rebuild_tray_menu()
         self.say(
             "位置已锁定，不会再被误拖啦。" if self.cfg.lock_position else "已解锁位置，可以自由拖动我了。",
             "idle",
             2800,
+            speak=False,
+        )
+
+    def _toggle_roam_enabled(self) -> None:
+        self.cfg.roam_enabled = not self.cfg.roam_enabled
+        if not self.cfg.roam_enabled:
+            self._stop_roaming()
+        save_config(self.cfg)
+        self._rebuild_tray_menu()
+        self.say(
+            "已开启闲置 3 分钟桌面自由漫步（全屏视频/游戏时自动回避）。"
+            if self.cfg.roam_enabled
+            else "已关闭闲置自由漫步，我会乖乖待在原地。",
+            "idle",
+            3200,
             speak=False,
         )
 
@@ -2190,6 +2371,7 @@ class RurukaPetWindow(QWidget):
     def _toggle_visible(self) -> None:
         if self.isVisible():
             self._hidden_to_tray = True
+            self._stop_roaming()
             self._event_refresh_timer.stop()
             self._sync_poll_timer_state()
             self.hide()
@@ -2205,6 +2387,7 @@ class RurukaPetWindow(QWidget):
 
     def _open_settings_impl(self) -> None:
         try:
+            self._stop_roaming()
             _log("open_settings triggered")
             if self._settings_dlg is None:
                 dlg = SettingsDialog(self.cfg)
@@ -2266,6 +2449,8 @@ class RurukaPetWindow(QWidget):
         self._consecutive_failures = 0
         self._unchanged_polls = 0
         self._sync_poll_timer_state()
+        if not self.cfg.roam_enabled or self.cfg.lock_position:
+            self._stop_roaming()
         self.adjustSize()
         self._rebuild_tray_menu()
         self.refresh_quota(manual=True)
@@ -2273,6 +2458,8 @@ class RurukaPetWindow(QWidget):
     def closeEvent(self, event: Any) -> None:  # noqa: N802
         if self._settings_dlg is not None:
             self._settings_dlg.close()
+        self._stop_roaming()
+        self._roam_check_timer.stop()
         self._event_refresh_timer.stop()
         self._poll_timer.stop()
         self._countdown_timer.stop()

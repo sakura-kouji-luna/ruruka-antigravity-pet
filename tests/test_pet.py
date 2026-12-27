@@ -40,6 +40,7 @@ from ruruka_pet.quota_api import (
     save_quota_cache,
     summarize_network_error,
 )
+from ruruka_pet.roaming import should_allow_roaming
 from ruruka_pet.sprite_processor import ensure_sprites
 from ruruka_pet.ui_pet import MagicParticle, RurukaPetWindow, SettingsDialog
 from ruruka_pet.voice import (
@@ -302,6 +303,7 @@ class PetTests(unittest.TestCase):
         # 下拉列表文本颜色必须是亮色，避免深紫背景黑字看不清
         self.assertGreater(dlg.fps_combo.view().palette().text().color().lightness(), 200)
         self.assertTrue(dlg.chk_lock_pos.isChecked())
+        self.assertTrue(dlg.chk_roam.isChecked())
         self.assertEqual(dlg.voice_volume_slider.value(), 45)
 
         with (
@@ -313,6 +315,7 @@ class PetTests(unittest.TestCase):
             dlg.fps_combo.setCurrentIndex(dlg.fps_combo.findData(90))
             dlg.chk_effects.setChecked(False)
             dlg.chk_autostart.setChecked(True)
+            dlg.chk_roam.setChecked(False)
             dlg.voice_volume_slider.setValue(30)
             dlg._apply_and_close()
             m_auto.assert_called_once_with(True)
@@ -321,6 +324,7 @@ class PetTests(unittest.TestCase):
         self.assertEqual(cfg.pet_scale, 0.9)
         self.assertEqual(cfg.animation_fps, 90)
         self.assertEqual(cfg.refresh_interval_sec, 60)
+        self.assertFalse(cfg.roam_enabled)
         self.assertFalse(cfg.show_magic_circle)
         self.assertFalse(cfg.show_particles)
         self.assertEqual(cfg.voice_volume, 30)
@@ -683,6 +687,65 @@ class PetTests(unittest.TestCase):
         self.assertEqual(res["client_secret"], "keep-csec")
         self.assertEqual(res["access_token"], "fresh-at")
         self.assertEqual(len(saved), 1)
+
+    def test_idle_roaming_and_fullscreen_guard(self) -> None:
+        # 1. 纯规则判定：3 分钟未满、全屏视频/游戏、锁位置、隐藏、拖拽、打开设置均禁止漫步
+        base_kw = dict(
+            roam_enabled=True,
+            lock_position=False,
+            is_visible=True,
+            is_dragging=False,
+            settings_open=False,
+            idle_seconds=185.0,
+            idle_threshold_sec=180.0,
+            fullscreen_active=False,
+        )
+        self.assertTrue(should_allow_roaming(**base_kw))
+        self.assertFalse(should_allow_roaming(**{**base_kw, "idle_seconds": 179.9}))
+        self.assertFalse(should_allow_roaming(**{**base_kw, "fullscreen_active": True}))
+        self.assertFalse(should_allow_roaming(**{**base_kw, "lock_position": True}))
+        self.assertFalse(should_allow_roaming(**{**base_kw, "roam_enabled": False}))
+        self.assertFalse(should_allow_roaming(**{**base_kw, "is_visible": False}))
+        self.assertFalse(should_allow_roaming(**{**base_kw, "settings_open": True}))
+
+        # 2. 窗口漫步启动、移动一步与全屏/动鼠标瞬间刹车
+        cfg = PetConfig(quota_source="demo", enable_udp_listener=False, voice_enabled=False, roam_enabled=True)
+        with patch("ruruka_pet.ui_pet.save_config"):
+            win = RurukaPetWindow(cfg)
+            win.show()
+            self._app.processEvents()
+
+            # 全屏看视频或打游戏时，即使闲置 5 分钟也绝对不跑
+            with (
+                patch("ruruka_pet.ui_pet.get_system_idle_seconds", return_value=300.0),
+                patch("ruruka_pet.ui_pet.is_fullscreen_or_game_active", return_value=True),
+            ):
+                win._roam_check_tick()
+                self.assertFalse(win._roam_active)
+                self.assertFalse(win._roam_move_timer.isActive())
+
+            # 非全屏且闲置满 3 分钟 -> 启动桌面漫步并开始小跑移动
+            with (
+                patch("ruruka_pet.ui_pet.get_system_idle_seconds", return_value=200.0),
+                patch("ruruka_pet.ui_pet.is_fullscreen_or_game_active", return_value=False),
+            ):
+                win._roam_check_tick()
+                self.assertTrue(win._roam_active)
+                self.assertTrue(win._roam_move_timer.isActive())
+                self.assertTrue(win.canvas._roaming_running)
+                start_pos = win.pos()
+                win._roam_last_step -= 0.06
+                win._roam_move_step()
+                self.assertNotEqual(win.pos(), start_pos)
+
+                # 用户突然动了鼠标 -> 立即刹车停稳
+                with patch("ruruka_pet.ui_pet.get_system_idle_seconds", return_value=0.2):
+                    win._roam_move_step()
+                    self.assertFalse(win._roam_active)
+                    self.assertFalse(win._roam_move_timer.isActive())
+                    self.assertFalse(win.canvas._roaming_running)
+
+            win.close()
 
 
 if __name__ == "__main__":

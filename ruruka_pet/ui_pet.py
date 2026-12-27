@@ -33,6 +33,7 @@ from PyQt6.QtGui import (
     QLinearGradient,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
     QPixmap,
     QRadialGradient,
@@ -47,7 +48,7 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
+    QListView,
     QMenu,
     QMessageBox,
     QProgressBar,
@@ -72,12 +73,19 @@ from .character import (
     MoodState,
     pick_quote,
 )
-from .config import CONFIG_DIR, VALID_ANIMATION_FPS, PetConfig, normalize_animation_fps, save_config
+from .config import (
+    CONFIG_DIR,
+    PET_OUTFITS,
+    VALID_ANIMATION_FPS,
+    PetConfig,
+    normalize_animation_fps,
+    normalize_pet_outfit,
+    save_config,
+)
 from .quota_api import (
     ModelQuota,
     QuotaBucket,
     QuotaSnapshot,
-    clear_saved_token,
     fetch_quota_snapshot,
     import_local_antigravity_token,
     load_quota_cache,
@@ -92,7 +100,6 @@ from .sprite_processor import ensure_sprites
 from .voice import (
     RurukaVoicePlayer,
     ensure_voice_dirs,
-    open_voices_folder,
     pick_custom_voice_clip,
 )
 
@@ -257,6 +264,10 @@ class RurukaCanvas(QWidget):
         self.sprite_paths = sprite_paths
         self.pixmaps: dict[str, QPixmap] = {}
         self._scaled_cache: dict[tuple[str, int, int, float], QPixmap] = {}
+        self._glow_cache: dict[tuple[str, str, int, int, float], QPixmap] = {}
+        self._shadow_cache: dict[tuple[int, int, int, float], QPixmap] = {}
+        self._magic_circle_cache: dict[tuple[str, str, int, int, float, int], QPixmap] = {}
+        self._particle_cache: dict[tuple[str, int, int, float], QPixmap] = {}
         self._reload_pixmaps()
 
         self.mood: MoodState = "idle"
@@ -297,9 +308,16 @@ class RurukaCanvas(QWidget):
             self._anim_timer.stop()
         super().hideEvent(event)
 
+    def _clear_render_caches(self) -> None:
+        self._scaled_cache.clear()
+        self._glow_cache.clear()
+        self._shadow_cache.clear()
+        self._magic_circle_cache.clear()
+        self._particle_cache.clear()
+
     def _reload_pixmaps(self) -> None:
         self.pixmaps.clear()
-        self._scaled_cache.clear()
+        self._clear_render_caches()
         for key, path in self.sprite_paths.items():
             pm = QPixmap(str(path))
             if not pm.isNull():
@@ -319,7 +337,7 @@ class RurukaCanvas(QWidget):
 
     def set_scale(self, scale: float) -> None:
         self.cfg.pet_scale = scale
-        self._scaled_cache.clear()
+        self._clear_render_caches()
         self._apply_size()
         self.update()
 
@@ -350,11 +368,18 @@ class RurukaCanvas(QWidget):
         if self.cfg.show_particles:
             if len(self._particles) < 16 and random.random() < min(0.6, 0.25 * step):
                 w, h = self.width(), self.height()
-                colors = [
-                    QColor(216, 165, 255, 225),
-                    QColor(246, 206, 118, 225),
-                    QColor(186, 110, 255, 215),
-                ]
+                if self.cfg.pet_outfit == "arcana_white":
+                    colors = [
+                        QColor(255, 250, 236, 235),
+                        QColor(252, 214, 128, 230),
+                        QColor(251, 198, 224, 225),
+                    ]
+                else:
+                    colors = [
+                        QColor(216, 165, 255, 225),
+                        QColor(246, 206, 118, 225),
+                        QColor(186, 110, 255, 215),
+                    ]
                 self._particles.append(
                     MagicParticle(
                         angle=random.uniform(0.0, math.tau),
@@ -382,65 +407,200 @@ class RurukaCanvas(QWidget):
 
         self.update()
 
+    def _get_shadow_pixmap(self, w: int, h: int, dpr: float, bucket: int) -> QPixmap:
+        key = (w, h, bucket, dpr)
+        cached = self._shadow_cache.get(key)
+        if cached is not None:
+            return cached
+        shadow_scale = 1.0 - ((bucket - 2) * 0.03)
+        rx = max(8.0, w * 0.22 * shadow_scale)
+        ry = max(4.0, h * 0.04 * shadow_scale)
+        pw = max(2, int(math.ceil(rx * 2 + 4)))
+        ph = max(2, int(math.ceil(ry * 2 + 4)))
+        pm = QPixmap(max(1, int(round(pw * dpr))), max(1, int(round(ph * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx, cy = pw / 2.0, ph / 2.0
+        grad = QRadialGradient(cx, cy, rx)
+        grad.setColorAt(0.0, QColor(12, 6, 28, 125))
+        grad.setColorAt(0.65, QColor(32, 16, 68, 55))
+        grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(QRectF(cx - rx, cy - ry, rx * 2, ry * 2))
+        p.end()
+        self._shadow_cache[key] = pm
+        return pm
+
+    def _get_glow_pixmap(self, outfit: str, mood: str, w: int, h: int, dpr: float) -> QPixmap:
+        mood_bucket = "alert" if mood == "alert" else "normal"
+        key = (outfit, mood_bucket, w, h, dpr)
+        cached = self._glow_cache.get(key)
+        if cached is not None:
+            return cached
+        gw = max(2, int(math.ceil(w * 0.74)))
+        gh = max(2, int(math.ceil(h * 0.72)))
+        pm = QPixmap(max(1, int(round(gw * dpr))), max(1, int(round(gh * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if mood_bucket == "alert":
+            glow_color = QColor(245, 92, 138, 60)
+        elif outfit == "arcana_white":
+            glow_color = QColor(255, 228, 175, 72)
+        else:
+            glow_color = QColor(168, 92, 255, 62)
+        grad = QRadialGradient(gw / 2.0, gh / 2.0, w * 0.37)
+        grad.setColorAt(0.0, glow_color)
+        grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(QRectF(0.0, 0.0, gw, gh))
+        p.end()
+        self._glow_cache[key] = pm
+        return pm
+
+    def _get_magic_circle_pixmap(
+        self, outfit: str, mood: str, rx: float, ry: float, dpr: float, angle_deg: int
+    ) -> QPixmap:
+        """按 60° 六芒星对称周期懒缓存预渲染好的椭圆魔法阵贴图（消除每帧虚线/路径光栅化）。"""
+        mood_bucket = "alert" if mood == "alert" else "normal"
+        rx_i = max(8, int(round(rx)))
+        ry_i = max(4, int(round(ry)))
+        step_deg = int(angle_deg) % 60
+        key = (outfit, mood_bucket, rx_i, ry_i, dpr, step_deg)
+        cached = self._magic_circle_cache.get(key)
+        if cached is not None:
+            return cached
+
+        pad = 4
+        pw = rx_i * 2 + pad * 2
+        ph = ry_i * 2 + pad * 2
+        pm = QPixmap(max(1, int(round(pw * dpr))), max(1, int(round(ph * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.translate(pw / 2.0, ph / 2.0)
+        p.scale(1.0, ry_i / max(1.0, float(rx_i)))
+        p.rotate(float(step_deg))
+
+        if mood_bucket == "alert":
+            ring_color = QColor(240, 96, 146, 175)
+            fill_color = QColor(145, 42, 85, 30)
+            gold_color = QColor(235, 195, 108, 170)
+        elif outfit == "arcana_white":
+            ring_color = QColor(252, 214, 232, 185)
+            fill_color = QColor(255, 240, 215, 34)
+            gold_color = QColor(246, 212, 126, 185)
+        else:
+            ring_color = QColor(182, 114, 255, 165)
+            fill_color = QColor(115, 55, 200, 32)
+            gold_color = QColor(235, 195, 108, 170)
+
+        p.setBrush(fill_color)
+        p.setPen(QPen(ring_color, 2.0))
+        p.drawEllipse(QRectF(-rx_i, -rx_i, rx_i * 2, rx_i * 2))
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(gold_color, 1.4, Qt.PenStyle.DashLine))
+        r_inner = rx_i * 0.80
+        p.drawEllipse(QRectF(-r_inner, -r_inner, r_inner * 2, r_inner * 2))
+
+        p.setPen(QPen(gold_color, 1.3))
+        for offset_deg in (0, 60):
+            path = QPainterPath()
+            for i in range(4):
+                ang = math.radians(offset_deg + i * 120)
+                pt_x = math.cos(ang) * r_inner * 0.92
+                pt_y = math.sin(ang) * r_inner * 0.92
+                if i == 0:
+                    path.moveTo(pt_x, pt_y)
+                else:
+                    path.lineTo(pt_x, pt_y)
+            p.drawPath(path)
+
+        p.end()
+        self._magic_circle_cache[key] = pm
+        return pm
+
+    def _get_particle_pixmap(self, kind: str, hue: QColor, size_bucket: int, dpr: float) -> QPixmap:
+        key = (kind, hue.rgba(), size_bucket, dpr)
+        cached = self._particle_cache.get(key)
+        if cached is not None:
+            return cached
+        r = float(size_bucket)
+        side = max(6, int(math.ceil(r * 2.4)) + 4)
+        pm = QPixmap(max(1, int(round(side * dpr))), max(1, int(round(side * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        col = QColor(hue)
+        col.setAlpha(255)
+        p.setBrush(col)
+        cx = side / 2.0
+        if kind == "star":
+            self._draw_four_point_star(p, cx, cx, r)
+        else:
+            self._draw_tiny_butterfly(p, cx, cx, r)
+        p.end()
+        self._particle_cache[key] = pm
+        return pm
+
     def paintEvent(self, event: Any) -> None:  # noqa: N802
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-
+        # 所有元素均已按真实屏幕 DPR 离线抗锯齿预渲染为 QPixmap，主绘制路径零渐变/零路径光栅化
         w, h = self.width(), self.height()
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        outfit = self.cfg.pet_outfit
         cx, cy_circle = w / 2.0, h * 0.84
 
         # 1. 角色浮动与高度差
         bob = math.sin(self._phase) * 4.5
         if self.hovered:
             bob -= 4.5
+        bob_i = int(round(bob))
 
-        # 2. 脚下暗影奥秘魔法阵 + 立体投影
+        # 2. 脚下预渲染魔法阵 + 立体投影贴图
         if self.cfg.show_magic_circle:
-            self._draw_magic_circle(painter, cx, cy_circle, w * 0.35, w * 0.105)
-
-        shadow_scale = 1.0 - (bob * 0.015)
-        shadow_grad = QRadialGradient(cx, cy_circle, w * 0.22 * shadow_scale)
-        shadow_grad.setColorAt(0.0, QColor(12, 6, 28, 125))
-        shadow_grad.setColorAt(0.65, QColor(32, 16, 68, 55))
-        shadow_grad.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(shadow_grad)
-        painter.drawEllipse(
-            QRectF(
-                cx - w * 0.22 * shadow_scale,
-                cy_circle - h * 0.04 * shadow_scale,
-                w * 0.44 * shadow_scale,
-                h * 0.08 * shadow_scale,
+            mc_pm = self._get_magic_circle_pixmap(
+                outfit, self.mood, w * 0.35, w * 0.105, dpr, int(round(self._circle_angle))
             )
-        )
+            mc_w = mc_pm.width() / dpr
+            mc_h = mc_pm.height() / dpr
+            painter.drawPixmap(QPoint(int(round(cx - mc_w / 2.0)), int(round(cy_circle - mc_h / 2.0))), mc_pm)
+
+        shadow_bucket = max(0, min(4, int(round((bob + 9.0) / 3.5))))
+        sh_pm = self._get_shadow_pixmap(w, h, dpr, shadow_bucket)
+        sh_w = sh_pm.width() / dpr
+        sh_h = sh_pm.height() / dpr
+        painter.drawPixmap(QPoint(int(round(cx - sh_w / 2.0)), int(round(cy_circle - sh_h / 2.0))), sh_pm)
 
         # 3. 背面环绕粒子 (z < 0)
         for p in self._particles:
             if math.sin(p.angle) < 0:
-                self._paint_particle(painter, cx, p)
+                self._paint_particle(painter, cx, p, dpr)
 
-        # 4. 绘制露露卡 2D 高清透明立绘（启用按 DPR 缓存的平滑缩放）
+        # 4. 背后体积光晕贴图 + 露露卡 2D 高清透明立绘（均为 1:1 DPR 预缓存高速贴图）
         key, pm = self._active_key_and_pixmap()
         if pm is not None:
+            glow_pm = self._get_glow_pixmap(outfit, self.mood, w, h, dpr)
+            painter.drawPixmap(QPoint(int(round(w * 0.13)), int(round(h * 0.12)) + bob_i), glow_pm)
+
             max_h = int(h * 0.88)
             max_w = int(w * 0.90)
             target_size = pm.size().scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio)
             tw, th = target_size.width(), target_size.height()
 
-            px = (w - tw) / 2.0
-            py = (h - th) * 0.50 + bob
+            px = int(round((w - tw) / 2.0))
+            py = int(round((h - th) * 0.50)) + bob_i
 
-            # 背后淡淡紫金体积光晕
-            glow_color = QColor(245, 92, 138, 60) if self.mood == "alert" else QColor(168, 92, 255, 62)
-            grad = QRadialGradient(w / 2.0, h * 0.48 + bob, w * 0.37)
-            grad.setColorAt(0.0, glow_color)
-            grad.setColorAt(1.0, QColor(0, 0, 0, 0))
-            painter.setBrush(grad)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(w * 0.13, h * 0.12 + bob, w * 0.74, h * 0.72))
-
-            dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
             cache_key = (key, tw, th, dpr)
             scaled = self._scaled_cache.get(cache_key)
             if scaled is None:
@@ -452,7 +612,7 @@ class RurukaCanvas(QWidget):
                 )
                 scaled.setDevicePixelRatio(dpr)
                 self._scaled_cache[cache_key] = scaled
-            painter.drawPixmap(QPoint(int(round(px)), int(round(py))), scaled)
+            painter.drawPixmap(QPoint(px, py), scaled)
         else:
             painter.setBrush(QColor(34, 22, 60, 220))
             painter.setPen(QPen(QColor(225, 185, 95), 2))
@@ -463,58 +623,27 @@ class RurukaCanvas(QWidget):
         # 5. 前面环绕粒子 (z >= 0)
         for p in self._particles:
             if math.sin(p.angle) >= 0:
-                self._paint_particle(painter, cx, p)
+                self._paint_particle(painter, cx, p, dpr)
+        painter.setOpacity(1.0)
 
-    def _paint_particle(self, painter: QPainter, cx: float, p: MagicParticle) -> None:
+    def _paint_particle(self, painter: QPainter, cx: float, p: MagicParticle, dpr: float) -> None:
         depth = math.sin(p.angle)  # -1(后) ~ +1(前)
         px = cx + math.cos(p.angle) * p.radius_x
         py = p.y_offset + depth * 9.0
         scale = 0.72 + 0.38 * ((depth + 1.0) / 2.0)
-        alpha = int(255 * math.sin(math.pi * (p.life / p.max_life)) * (0.65 + 0.35 * ((depth + 1.0) / 2.0)))
-        col = QColor(p.hue)
-        col.setAlpha(max(0, min(255, alpha)))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(col)
-        if p.kind == "star":
-            self._draw_four_point_star(painter, px, py, p.size * scale)
-        else:
-            self._draw_tiny_butterfly(painter, px, py, p.size * scale)
-
-    def _draw_magic_circle(
-        self, painter: QPainter, cx: float, cy: float, rx: float, ry: float
-    ) -> None:
-        painter.save()
-        painter.translate(cx, cy)
-        painter.scale(1.0, ry / max(1.0, rx))
-        painter.rotate(self._circle_angle)
-
-        ring_color = QColor(240, 96, 146, 175) if self.mood == "alert" else QColor(182, 114, 255, 165)
-        gold_color = QColor(235, 195, 108, 170)
-
-        painter.setBrush(QColor(115, 55, 200, 32))
-        painter.setPen(QPen(ring_color, 2.0))
-        painter.drawEllipse(QRectF(-rx, -rx, rx * 2, rx * 2))
-
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(gold_color, 1.4, Qt.PenStyle.DashLine))
-        r_inner = rx * 0.80
-        painter.drawEllipse(QRectF(-r_inner, -r_inner, r_inner * 2, r_inner * 2))
-
-        # 六芒星几何线
-        painter.setPen(QPen(gold_color, 1.3))
-        for offset_deg in (0, 60):
-            path = QPainterPath()
-            for i in range(4):
-                ang = math.radians(offset_deg + i * 120)
-                pt_x = math.cos(ang) * r_inner * 0.92
-                pt_y = math.sin(ang) * r_inner * 0.92
-                if i == 0:
-                    path.moveTo(pt_x, pt_y)
-                else:
-                    path.lineTo(pt_x, pt_y)
-            painter.drawPath(path)
-
-        painter.restore()
+        opacity = (
+            math.sin(math.pi * (p.life / p.max_life))
+            * (0.65 + 0.35 * ((depth + 1.0) / 2.0))
+            * (p.hue.alpha() / 255.0)
+        )
+        if opacity <= 0.02:
+            return
+        size_bucket = max(3, min(10, int(round(p.size * scale / 2.0)) * 2))
+        spr = self._get_particle_pixmap(p.kind, p.hue, size_bucket, dpr)
+        half_w = (spr.width() / dpr) / 2.0
+        half_h = (spr.height() / dpr) / 2.0
+        painter.setOpacity(max(0.0, min(1.0, opacity)))
+        painter.drawPixmap(QPoint(int(round(px - half_w)), int(round(py - half_h))), spr)
 
     @staticmethod
     def _draw_four_point_star(painter: QPainter, x: float, y: float, r: float) -> None:
@@ -604,6 +733,45 @@ class RurukaCanvas(QWidget):
 # ---------------------------------------------------------------------------
 # 常态化模型额度看板（带模型选择框）
 # ---------------------------------------------------------------------------
+
+
+def _style_dark_combo_popup(combo: QComboBox) -> None:
+    """强制为 QComboBox 下拉列表设置高对比深紫底 + 亮白字，兼容 Windows 11 原生主题。"""
+    view = QListView(combo)
+    pal = view.palette()
+    pal.setColor(QPalette.ColorRole.Base, QColor("#1a1230"))
+    pal.setColor(QPalette.ColorRole.Window, QColor("#1a1230"))
+    pal.setColor(QPalette.ColorRole.Text, QColor("#faf5ff"))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor("#faf5ff"))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor("#6d28d9"))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#fff7d6"))
+    view.setPalette(pal)
+    view.setStyleSheet(
+        """
+        QListView {
+            background-color: #1a1230;
+            color: #faf5ff;
+            border: 1px solid #c99d4a;
+            outline: 0;
+            padding: 2px;
+        }
+        QListView::item {
+            color: #faf5ff;
+            background-color: #1a1230;
+            padding: 5px 10px;
+            border-radius: 4px;
+        }
+        QListView::item:hover {
+            background-color: rgba(139, 92, 246, 0.38);
+            color: #ffffff;
+        }
+        QListView::item:selected {
+            background-color: #6d28d9;
+            color: #fff7d6;
+        }
+        """
+    )
+    combo.setView(view)
 
 
 def _pct_color(pct: float) -> str:
@@ -706,6 +874,7 @@ class QuotaDockWidget(QFrame):
     """常驻桌宠下方的模型额度选择器与极简分组看板。"""
 
     model_changed = pyqtSignal(str)
+    outfit_changed = pyqtSignal(str)
     refresh_requested = pyqtSignal()
     settings_requested = pyqtSignal()
     toggle_expand_requested = pyqtSignal(bool)
@@ -779,7 +948,7 @@ class QuotaDockWidget(QFrame):
                 border: 1px solid rgba(192, 132, 252, 0.35);
                 border-radius: 6px;
                 font-size: 11px;
-                padding: 2px 6px;
+                padding: 0px;
             }
             QPushButton#DockBtn:hover {
                 background-color: rgba(168, 85, 247, 0.28);
@@ -801,6 +970,11 @@ class QuotaDockWidget(QFrame):
             "border: 1px solid rgba(216, 180, 254, 0.45); border-radius: 5px;"
             "padding: 1px 6px; font-size: 9px; font-weight: 700;"
         )
+
+        self.btn_outfit = QPushButton("👗")
+        self.btn_outfit.setObjectName("DockBtn")
+        self.btn_outfit.setFixedSize(24, 22)
+        self.btn_outfit.clicked.connect(self._show_outfit_menu)
 
         self.btn_refresh = QPushButton("↻")
         self.btn_refresh.setObjectName("DockBtn")
@@ -828,14 +1002,17 @@ class QuotaDockWidget(QFrame):
 
         header.addWidget(self.tier_pill)
         header.addStretch(1)
+        header.addWidget(self.btn_outfit)
         header.addWidget(self.btn_refresh)
         header.addWidget(self.btn_expand)
         header.addWidget(self.btn_hide)
         header.addWidget(self.btn_settings)
         root.addLayout(header)
+        self.sync_outfit_tooltip()
 
         # 精简模型组选择框（仅保留大类组）
         self.model_combo = QComboBox()
+        _style_dark_combo_popup(self.model_combo)
         self.model_combo.setToolTip("选择重点关注的模型配额组")
         self.model_combo.currentIndexChanged.connect(self._on_combo_changed)
         combo_arrow = QLabel("▾", self.model_combo)
@@ -866,6 +1043,37 @@ class QuotaDockWidget(QFrame):
 
     def _update_expand_icon(self) -> None:
         self.btn_expand.setText("▾" if self.cfg.compact_single_group else "▴")
+
+    def sync_outfit_tooltip(self) -> None:
+        cur = normalize_pet_outfit(self.cfg.pet_outfit)
+        label = dict(PET_OUTFITS).get(cur, cur)
+        self.btn_outfit.setToolTip(f"切换 2D 角色形态（当前：{label}）")
+
+    def _build_outfit_menu(self) -> QMenu:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #191030;
+                color: #f5ebff;
+                border: 1px solid #c99d4a;
+                padding: 4px;
+            }
+            QMenu::item { padding: 6px 16px; border-radius: 4px; }
+            QMenu::item:selected { background-color: #6d28d9; color: #fffbeb; }
+            """
+        )
+        cur = normalize_pet_outfit(self.cfg.pet_outfit)
+        for outfit_key, outfit_label in PET_OUTFITS:
+            mark = "✓ " if outfit_key == cur else "   "
+            act = QAction(f"{mark}{outfit_label}", menu)
+            act.triggered.connect(lambda _chk=False, ok=outfit_key: self.outfit_changed.emit(ok))
+            menu.addAction(act)
+        return menu
+
+    def _show_outfit_menu(self) -> None:
+        menu = self._build_outfit_menu()
+        menu.exec(self.btn_outfit.mapToGlobal(QPoint(0, self.btn_outfit.height() + 2)))
 
     def _on_toggle_expand(self) -> None:
         self.cfg.compact_single_group = not self.cfg.compact_single_group
@@ -1061,7 +1269,7 @@ class QuotaDockWidget(QFrame):
 
 
 class SettingsDialog(QDialog):
-    """精简单页桌宠设置：只保留高频刚需项，高级网络代理默认折叠收起。"""
+    """精简单页桌宠设置：只保留最常用的外观、帧率、语音与独立启动项。"""
 
     config_applied = pyqtSignal()
     auth_completed = pyqtSignal()
@@ -1071,7 +1279,6 @@ class SettingsDialog(QDialog):
         self.cfg = cfg
         self._auth_thread: threading.Thread | None = None
         self._auth_worker: AuthWorker | None = None
-        self._preview_player: RurukaVoicePlayer | None = None
         self._initial_autostart = is_windows_autostart_enabled()
 
         self.setWindowTitle(f"{CHARACTER_NAME} · 桌宠设置")
@@ -1101,12 +1308,29 @@ class SettingsDialog(QDialog):
                 border: 1px solid rgba(168, 85, 247, 0.28);
                 border-radius: 9px;
             }
-            QLineEdit, QComboBox {
+            QComboBox {
                 background-color: #241942;
                 color: #faf5ff;
                 border: 1px solid #8a64d6;
                 border-radius: 6px;
                 padding: 4px 8px;
+            }
+            QComboBox:hover { border-color: #f3c96b; }
+            QComboBox QAbstractItemView {
+                background-color: #1a1230;
+                color: #faf5ff;
+                selection-background-color: #6d28d9;
+                selection-color: #fff7d6;
+                border: 1px solid #c99d4a;
+                outline: 0;
+            }
+            QComboBox QAbstractItemView::item {
+                color: #faf5ff;
+                padding: 5px 10px;
+            }
+            QComboBox QAbstractItemView::item:selected {
+                background-color: #6d28d9;
+                color: #fff7d6;
             }
             QPushButton {
                 background-color: #5b21b6;
@@ -1128,16 +1352,6 @@ class SettingsDialog(QDialog):
                 background-color: rgba(168, 85, 247, 0.25);
                 border-color: #e9c46a;
             }
-            QPushButton#LinkToggle {
-                background: transparent;
-                border: none;
-                color: #b49fd6;
-                text-align: left;
-                padding: 2px 0px;
-                font-size: 11px;
-                font-weight: 500;
-            }
-            QPushButton#LinkToggle:hover { color: #f5d076; }
             QCheckBox { color: #f3e8ff; spacing: 6px; }
             """
         )
@@ -1170,7 +1384,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(auth_card)
         self._refresh_auth_label()
 
-        # ---- 2. 外观与常驻 ----
+        # ---- 2. 外观与窗口 ----
         appear_card = QFrame()
         appear_card.setObjectName("SectionCard")
         appear_lay = QVBoxLayout(appear_card)
@@ -1183,6 +1397,16 @@ class SettingsDialog(QDialog):
 
         form = QFormLayout()
         form.setSpacing(7)
+
+        self.outfit_combo = QComboBox()
+        _style_dark_combo_popup(self.outfit_combo)
+        for outfit_key, outfit_label in PET_OUTFITS:
+            self.outfit_combo.addItem(outfit_label, outfit_key)
+        cur_outfit = normalize_pet_outfit(self.cfg.pet_outfit)
+        outfit_idx = self.outfit_combo.findData(cur_outfit)
+        if outfit_idx >= 0:
+            self.outfit_combo.setCurrentIndex(outfit_idx)
+        form.addRow("角色形态:", self.outfit_combo)
 
         scale_row = QHBoxLayout()
         self.scale_slider = QSlider(Qt.Orientation.Horizontal)
@@ -1198,26 +1422,14 @@ class SettingsDialog(QDialog):
         form.addRow("桌宠大小:", scale_row)
 
         self.fps_combo = QComboBox()
-        fps_labels = {30: "30 FPS（省电）", 60: "60 FPS（默认）", 90: "90 FPS（极顺滑）"}
+        _style_dark_combo_popup(self.fps_combo)
         for fps_val in VALID_ANIMATION_FPS:
-            self.fps_combo.addItem(fps_labels[fps_val], fps_val)
+            self.fps_combo.addItem(f"{fps_val} FPS", fps_val)
         cur_fps = normalize_animation_fps(self.cfg.animation_fps)
         fps_idx = self.fps_combo.findData(cur_fps)
         if fps_idx >= 0:
             self.fps_combo.setCurrentIndex(fps_idx)
         form.addRow("动画帧率:", self.fps_combo)
-
-        self.interval_combo = QComboBox()
-        presets = [(60, "每 1 分钟"), (180, "每 3 分钟"), (300, "每 5 分钟"), (600, "每 10 分钟")]
-        cur_sec = max(15, int(self.cfg.refresh_interval_sec))
-        if cur_sec not in {sec for sec, _ in presets}:
-            presets.insert(0, (cur_sec, f"每 {cur_sec} 秒"))
-        for sec, label in presets:
-            self.interval_combo.addItem(label, sec)
-        iv_idx = self.interval_combo.findData(cur_sec)
-        if iv_idx >= 0:
-            self.interval_combo.setCurrentIndex(iv_idx)
-        form.addRow("刷新频率:", self.interval_combo)
 
         appear_lay.addLayout(form)
 
@@ -1240,14 +1452,14 @@ class SettingsDialog(QDialog):
         appear_lay.addLayout(chk_grid)
         layout.addWidget(appear_card)
 
-        # ---- 3. 日语原声与快捷方式 ----
+        # ---- 3. 语音与快捷方式 ----
         voice_card = QFrame()
         voice_card.setObjectName("SectionCard")
         voice_lay = QVBoxLayout(voice_card)
         voice_lay.setContentsMargins(10, 8, 10, 8)
         voice_lay.setSpacing(7)
 
-        lbl_voice = QLabel("日语原声与独立启动")
+        lbl_voice = QLabel("语音与独立启动")
         lbl_voice.setObjectName("SectionTitle")
         voice_lay.addWidget(lbl_voice)
 
@@ -1270,57 +1482,14 @@ class SettingsDialog(QDialog):
         vol_row.addWidget(self.voice_volume_val)
         voice_lay.addLayout(vol_row)
 
-        tool_btns = QHBoxLayout()
-        tool_btns.setSpacing(6)
-        self.btn_test_voice = QPushButton("🔊 试听")
-        self.btn_test_voice.setObjectName("SubtleBtn")
-        self.btn_test_voice.clicked.connect(self._preview_voice)
-        self.btn_open_voices = QPushButton("📂 原声目录")
-        self.btn_open_voices.setObjectName("SubtleBtn")
-        self.btn_open_voices.clicked.connect(lambda: open_voices_folder())
-        self.btn_shortcut = QPushButton("📌 桌面快捷方式")
+        self.btn_shortcut = QPushButton("📌 创建桌面与开始菜单快捷方式")
         self.btn_shortcut.setObjectName("SubtleBtn")
         self.btn_shortcut.setToolTip("在桌面与开始菜单创建带露露卡图标的独立启动方式")
         self.btn_shortcut.clicked.connect(self._create_shortcuts)
-        tool_btns.addWidget(self.btn_test_voice)
-        tool_btns.addWidget(self.btn_open_voices)
-        tool_btns.addWidget(self.btn_shortcut)
-        voice_lay.addLayout(tool_btns)
+        voice_lay.addWidget(self.btn_shortcut)
         layout.addWidget(voice_card)
 
         ensure_voice_dirs()
-
-        # ---- 4. 折叠高级选项（代理与清除凭据）----
-        self.btn_advanced = QPushButton("▸ 高级选项（网络代理 / 清除凭据）")
-        self.btn_advanced.setObjectName("LinkToggle")
-        self.btn_advanced.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_advanced.clicked.connect(self._toggle_advanced)
-        layout.addWidget(self.btn_advanced)
-
-        self.advanced_box = QFrame()
-        self.advanced_box.setObjectName("SectionCard")
-        adv_lay = QVBoxLayout(self.advanced_box)
-        adv_lay.setContentsMargins(10, 8, 10, 8)
-        adv_lay.setSpacing(6)
-
-        self.chk_sys_proxy = QCheckBox("自动使用系统代理")
-        self.chk_sys_proxy.setChecked(self.cfg.use_system_proxy)
-        adv_lay.addWidget(self.chk_sys_proxy)
-
-        proxy_row = QHBoxLayout()
-        proxy_row.addWidget(QLabel("自定义代理:"))
-        self.proxy_edit = QLineEdit(self.cfg.proxy_url)
-        self.proxy_edit.setPlaceholderText("留空则走系统代理，如 http://127.0.0.1:7890")
-        proxy_row.addWidget(self.proxy_edit)
-        adv_lay.addLayout(proxy_row)
-
-        self.btn_logout = QPushButton("清除已保存的账号凭据")
-        self.btn_logout.setObjectName("SubtleBtn")
-        self.btn_logout.clicked.connect(self._logout)
-        adv_lay.addWidget(self.btn_logout)
-
-        self.advanced_box.hide()
-        layout.addWidget(self.advanced_box)
 
         # ---- 底部确认按钮 ----
         bottom = QHBoxLayout()
@@ -1333,14 +1502,6 @@ class SettingsDialog(QDialog):
         bottom.addWidget(btn_cancel)
         bottom.addWidget(btn_save)
         layout.addLayout(bottom)
-
-    def _toggle_advanced(self) -> None:
-        visible = not self.advanced_box.isVisible()
-        self.advanced_box.setVisible(visible)
-        self.btn_advanced.setText(
-            "▾ 高级选项（网络代理 / 清除凭据）" if visible else "▸ 高级选项（网络代理 / 清除凭据）"
-        )
-        self.adjustSize()
 
     def _refresh_auth_label(self) -> None:
         tok = load_saved_token()
@@ -1356,8 +1517,6 @@ class SettingsDialog(QDialog):
     def _start_auth(self, mode: str) -> None:
         if self._auth_thread and self._auth_thread.is_alive():
             return
-        self.cfg.proxy_url = self.proxy_edit.text().strip()
-        self.cfg.use_system_proxy = self.chk_sys_proxy.isChecked()
         self.btn_oauth.setEnabled(False)
         self.btn_local.setEnabled(False)
         self.auth_status_lbl.setText(
@@ -1385,11 +1544,6 @@ class SettingsDialog(QDialog):
         self._refresh_auth_label()
         QMessageBox.warning(self, "登录未完成", err)
 
-    def _logout(self) -> None:
-        clear_saved_token()
-        self._refresh_auth_label()
-        self.auth_completed.emit()
-
     def _create_shortcuts(self) -> None:
         try:
             paths = create_windows_shortcuts(desktop=True, start_menu=True)
@@ -1404,24 +1558,11 @@ class SettingsDialog(QDialog):
         except Exception as exc:
             QMessageBox.warning(self, "创建失败", str(exc))
 
-    def _preview_voice(self) -> None:
-        preview_cfg = PetConfig(**self.cfg.__dict__)
-        preview_cfg.voice_enabled = True
-        preview_cfg.voice_volume = int(self.voice_volume_slider.value())
-        if self._preview_player is None:
-            self._preview_player = RurukaVoicePlayer(preview_cfg, self)
-        else:
-            self._preview_player.apply_config(preview_cfg)
-        clip = pick_custom_voice_clip("click", fallback_any=True)
-        if clip is not None:
-            self._preview_player.play_file(clip.path, force=True)
-        else:
-            self._preview_player.speak(STARTUP_GREETING_JA, event="startup", force=True)
-
     def _apply_and_close(self) -> None:
+        self.cfg.pet_outfit = normalize_pet_outfit(self.outfit_combo.currentData())
         self.cfg.pet_scale = round(self.scale_slider.value() / 100.0, 2)
         self.cfg.animation_fps = normalize_animation_fps(self.fps_combo.currentData())
-        self.cfg.refresh_interval_sec = int(self.interval_combo.currentData() or 60)
+        self.cfg.refresh_interval_sec = 60
         self.cfg.always_on_top = self.chk_ontop.isChecked()
         effects_on = self.chk_effects.isChecked()
         self.cfg.show_magic_circle = effects_on
@@ -1430,8 +1571,6 @@ class SettingsDialog(QDialog):
         self.cfg.voice_enabled = self.chk_voice_enabled.isChecked()
         self.cfg.voice_idle_enabled = False
         self.cfg.voice_volume = int(self.voice_volume_slider.value())
-        self.cfg.use_system_proxy = self.chk_sys_proxy.isChecked()
-        self.cfg.proxy_url = self.proxy_edit.text().strip()
 
         want_autostart = self.chk_autostart.isChecked()
         if want_autostart != self._initial_autostart:
@@ -1445,11 +1584,6 @@ class SettingsDialog(QDialog):
         self.config_applied.emit()
         self.accept()
 
-    def closeEvent(self, event: Any) -> None:  # noqa: N802
-        if self._preview_player is not None:
-            self._preview_player.stop()
-        super().closeEvent(event)
-
 
 # ---------------------------------------------------------------------------
 # 主桌宠窗口
@@ -1462,7 +1596,7 @@ class RurukaPetWindow(QWidget):
     def __init__(self, cfg: PetConfig) -> None:
         super().__init__()
         self.cfg = cfg
-        self.sprite_paths = ensure_sprites()
+        self.sprite_paths = ensure_sprites(self.cfg.pet_outfit)
         self._quota_thread: threading.Thread | None = None
         self._quota_worker: QuotaWorker | None = None
         self._settings_dlg: SettingsDialog | None = None
@@ -1513,9 +1647,10 @@ class RurukaPetWindow(QWidget):
         self.canvas.context_requested.connect(self._show_context_menu)
         root.addWidget(self.canvas, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        # 3. 常态化模型额度看板（含模型选择框与极简收起）
+        # 3. 常态化模型额度看板（含模型选择框、快捷换装与极简收起）
         self.dock = QuotaDockWidget(self.cfg, self)
         self.dock.model_changed.connect(self._on_model_selected)
+        self.dock.outfit_changed.connect(self._switch_outfit)
         self.dock.refresh_requested.connect(lambda: self.refresh_quota(manual=True))
         self.dock.settings_requested.connect(self.open_settings)
         self.dock.toggle_expand_requested.connect(lambda _: (self.adjustSize(), self._clamp_to_screen()))
@@ -1925,6 +2060,14 @@ class RurukaPetWindow(QWidget):
         act_dock.triggered.connect(self._toggle_quota_dock)
         menu.addAction(act_dock)
 
+        outfit_menu = menu.addMenu("👗 切换角色形态")
+        cur_outfit = normalize_pet_outfit(self.cfg.pet_outfit)
+        for outfit_key, outfit_label in PET_OUTFITS:
+            mark = "✓ " if outfit_key == cur_outfit else "   "
+            act = QAction(f"{mark}{outfit_label}", outfit_menu)
+            act.triggered.connect(lambda _chk=False, ok=outfit_key: self._switch_outfit(ok))
+            outfit_menu.addAction(act)
+
         act_lock = QAction(
             "🔓 解锁桌宠位置" if self.cfg.lock_position else "🔒 锁定桌宠位置",
             menu,
@@ -1996,6 +2139,27 @@ class RurukaPetWindow(QWidget):
     def _show_context_menu(self, global_pos: QPoint) -> None:
         menu = self._build_menu()
         menu.exec(global_pos)
+
+    def _switch_outfit(self, outfit: str) -> None:
+        target = normalize_pet_outfit(outfit)
+        if target == normalize_pet_outfit(self.cfg.pet_outfit) and self.sprite_paths:
+            return
+        self.cfg.pet_outfit = target
+        self.cfg.card_mode = False
+        save_config(self.cfg)
+        self.sprite_paths = ensure_sprites(target)
+        self.canvas._particles.clear()
+        self.canvas.update_sprites(self.sprite_paths)
+        self.dock.sync_outfit_tooltip()
+        self.adjustSize()
+        self._clamp_to_screen()
+        self._rebuild_tray_menu()
+        outfit_lines = {
+            "arcana_white": "照亮真相的白光——奥秘天使形态已就位。",
+            "casual": "换回日常常服轻松多了……顺便一起吃个冰淇淋吧。",
+            "shadow": "暗影与奥秘的魔力已重新汇聚。",
+        }
+        self.say(outfit_lines.get(target, "换装完成。"), "idle", 3400, speak=False)
 
     def _toggle_card_mode(self) -> None:
         self.cfg.card_mode = not self.cfg.card_mode
@@ -2091,6 +2255,9 @@ class RurukaPetWindow(QWidget):
         self._apply_window_flags()
         self.show()
         self._hidden_to_tray = False
+        self.sprite_paths = ensure_sprites(self.cfg.pet_outfit)
+        self.canvas.update_sprites(self.sprite_paths)
+        self.dock.sync_outfit_tooltip()
         self.canvas.set_scale(self.cfg.pet_scale)
         self.canvas._update_timer_interval()
         self.voice.apply_config(self.cfg)

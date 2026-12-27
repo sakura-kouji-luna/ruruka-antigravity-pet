@@ -6,8 +6,17 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter
 
+from .config import normalize_pet_outfit
+
 RAW_DIR = Path(__file__).resolve().parent.parent / "assets" / "raw"
+GENERATED_DIR = Path(__file__).resolve().parent.parent / "assets" / "generated"
 SPRITES_DIR = Path(__file__).resolve().parent.parent / "assets" / "sprites"
+
+OUTFIT_DIRS: dict[str, tuple[Path, Path]] = {
+    "shadow": (RAW_DIR, SPRITES_DIR / "2d"),
+    "arcana_white": (GENERATED_DIR / "arcana_white", SPRITES_DIR / "arcana_white"),
+    "casual": (GENERATED_DIR / "casual", SPRITES_DIR / "casual"),
+}
 
 
 def _is_chroma_green(r: int, g: int, b: int) -> bool:
@@ -111,21 +120,36 @@ def build_tarot_card_sprite(src_path: Path, dst_path: Path, target_height: int =
     return dst_path
 
 
-def ensure_sprites() -> dict[str, Path]:
-    """确保 2D 透明精灵图已处理就绪并返回路径映射。"""
-    style_out_dir = SPRITES_DIR / "2d"
+def _find_raw_sprite(raw_dir: Path, mood: str) -> Path | None:
+    direct = raw_dir / f"ruruka_{mood}.png"
+    if direct.exists():
+        return direct
+    versioned = sorted(raw_dir.glob(f"ruruka_{mood}-v*.png"))
+    if versioned:
+        return versioned[-1]
+    return None
+
+
+def ensure_sprites(outfit: str = "shadow") -> dict[str, Path]:
+    """确保指定形态的 2D 透明精灵图已处理就绪并返回路径映射。"""
+    normalized = normalize_pet_outfit(outfit)
+    raw_dir, style_out_dir = OUTFIT_DIRS.get(normalized, OUTFIT_DIRS["shadow"])
     style_out_dir.mkdir(parents=True, exist_ok=True)
     result: dict[str, Path] = {}
 
     for mood in ("idle", "icecream", "thinking", "alert"):
-        raw_file = RAW_DIR / f"ruruka_{mood}.png"
+        raw_file = _find_raw_sprite(raw_dir, mood)
         dst_file = style_out_dir / f"ruruka_{mood}.png"
-        if raw_file.exists() and (
+        if raw_file is not None and (
             not dst_file.exists() or raw_file.stat().st_mtime > dst_file.stat().st_mtime
         ):
             remove_green_screen(raw_file, dst_file)
         if dst_file.exists():
             result[mood] = dst_file
+
+    # 若新形态素材缺失，兜底回退到默认暗影形态
+    if not result and normalized != "shadow":
+        return ensure_sprites("shadow")
 
     card_dst = SPRITES_DIR / "ruruka_card.png"
     local_ref = RAW_DIR / "reference_art.jpg"

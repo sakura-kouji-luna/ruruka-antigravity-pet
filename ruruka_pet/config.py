@@ -14,6 +14,14 @@ QUOTA_CACHE_FILE = CONFIG_DIR / "quota_cache.json"
 VALID_ANIMATION_FPS = (30, 60, 90)
 DEFAULT_ANIMATION_FPS = 60
 
+PET_OUTFITS = (
+    ("shadow", "暗影天使（黑紫）"),
+    ("arcana_white", "奥秘天使（纯白）"),
+    ("casual", "日常常服"),
+)
+VALID_PET_OUTFITS = tuple(k for k, _ in PET_OUTFITS)
+DEFAULT_PET_OUTFIT = "shadow"
+
 
 def normalize_animation_fps(value: object) -> int:
     """将动画帧率规范化为支持的档位（30 / 60 / 90 FPS），默认 60 FPS。"""
@@ -24,6 +32,12 @@ def normalize_animation_fps(value: object) -> int:
     return fps if fps in VALID_ANIMATION_FPS else DEFAULT_ANIMATION_FPS
 
 
+def normalize_pet_outfit(value: object) -> str:
+    """将桌宠形态规范化为支持的 2D 形态键名。"""
+    key = str(value or "").strip().lower()
+    return key if key in VALID_PET_OUTFITS else DEFAULT_PET_OUTFIT
+
+
 @dataclass
 class PetConfig:
     """桌宠运行配置。"""
@@ -32,6 +46,7 @@ class PetConfig:
     refresh_interval_sec: int = 60
     always_on_top: bool = True
     pet_scale: float = 1.0
+    pet_outfit: str = DEFAULT_PET_OUTFIT  # shadow | arcana_white | casual
     animation_fps: int = DEFAULT_ANIMATION_FPS  # 30 | 60 | 90
     show_particles: bool = True
     show_magic_circle: bool = True
@@ -65,6 +80,7 @@ def load_config() -> PetConfig:
         defaults = asdict(PetConfig())
         merged = {k: raw.get(k, v) for k, v in defaults.items()}
         merged["animation_fps"] = normalize_animation_fps(merged.get("animation_fps"))
+        merged["pet_outfit"] = normalize_pet_outfit(merged.get("pet_outfit"))
         return PetConfig(**merged)
     except Exception:
         return PetConfig()

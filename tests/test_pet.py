@@ -57,17 +57,18 @@ class PetTests(unittest.TestCase):
         cls._app = QApplication.instance() or QApplication(sys.argv)
 
     def test_sprites_transparent_rgba(self) -> None:
-        sprites = ensure_sprites()
-        for key in ("idle", "icecream", "thinking", "alert"):
-            self.assertIn(key, sprites)
-            path = Path(sprites[key])
-            self.assertTrue(path.exists())
-            with Image.open(path) as img:
-                self.assertEqual(img.mode, "RGBA")
-                for pt in ((0, 0), (img.width - 1, 0), (0, img.height - 1), (img.width - 1, img.height - 1)):
-                    self.assertEqual(img.getpixel(pt)[3], 0)
-        if "card" in sprites:
-            self.assertTrue(Path(sprites["card"]).exists())
+        for outfit in ("shadow", "arcana_white", "casual"):
+            sprites = ensure_sprites(outfit)
+            for key in ("idle", "icecream", "thinking", "alert"):
+                self.assertIn(key, sprites)
+                path = Path(sprites[key])
+                self.assertTrue(path.exists())
+                with Image.open(path) as img:
+                    self.assertEqual(img.mode, "RGBA")
+                    for pt in ((0, 0), (img.width - 1, 0), (0, img.height - 1), (img.width - 1, img.height - 1)):
+                        self.assertEqual(img.getpixel(pt)[3], 0)
+            if "card" in sprites:
+                self.assertTrue(Path(sprites["card"]).exists())
 
     def test_quota_helpers(self) -> None:
         self.assertEqual(infer_pool("claude-sonnet-4-5", "Claude Sonnet"), "Claude")
@@ -233,9 +234,22 @@ class PetTests(unittest.TestCase):
             self.assertFalse(win.cfg.hide_quota_dock)
             self.assertFalse(win.dock.isHidden())
 
-            # 仅保留 2D 立绘模式（无 3D 切换入口）
+            # 支持 3 套 2D 露露卡形态实时切换（暗影天使 / 奥秘天使纯白 / 日常常服），并在刷新键旁提供快捷入口
             self.assertIn("2d", str(win.sprite_paths["idle"]))
             self.assertFalse(hasattr(win, "_toggle_render_style"))
+            self.assertTrue(hasattr(win.dock, "btn_outfit"))
+            outfit_menu = win.dock._build_outfit_menu()
+            self.assertEqual(len(outfit_menu.actions()), 3)
+            win.dock.outfit_changed.emit("arcana_white")
+            self.assertEqual(win.cfg.pet_outfit, "arcana_white")
+            self.assertIn("arcana_white", str(win.sprite_paths["idle"]))
+            self.assertIn("奥秘天使", win.dock.btn_outfit.toolTip())
+            win.dock.outfit_changed.emit("casual")
+            self.assertEqual(win.cfg.pet_outfit, "casual")
+            self.assertIn("casual", str(win.sprite_paths["idle"]))
+            win._switch_outfit("shadow")
+            self.assertEqual(win.cfg.pet_outfit, "shadow")
+            self.assertIn("2d", str(win.sprite_paths["idle"]))
 
             # 非模态打开精简设置弹窗
             win.open_settings()
@@ -257,23 +271,34 @@ class PetTests(unittest.TestCase):
         with patch("ruruka_pet.ui_pet.is_windows_autostart_enabled", return_value=False):
             dlg = SettingsDialog(cfg)
 
-        # 单页极简设计：没有 TabWidget，且移除了多余的 3D 切换 / AI TTS / UDP / 数据源控件
+        # 单页极简设计：移除多余的 3D 切换 / 刷新频率 / 试听 / 原声目录 / 高级选项等控件
         self.assertEqual(dlg.findChildren(QTabWidget), [])
-        self.assertFalse(hasattr(dlg, "style_combo"))
-        self.assertFalse(hasattr(dlg, "voice_engine_combo"))
-        self.assertFalse(hasattr(dlg, "voice_speaker_combo"))
-        self.assertFalse(hasattr(dlg, "udp_spin"))
-        self.assertFalse(hasattr(dlg, "source_combo"))
-
-        # 高级选项默认收起，点击可展开
-        self.assertTrue(dlg.advanced_box.isHidden())
-        dlg._toggle_advanced()
-        self.assertFalse(dlg.advanced_box.isHidden())
+        for removed_attr in (
+            "style_combo",
+            "interval_combo",
+            "btn_test_voice",
+            "btn_open_voices",
+            "btn_advanced",
+            "advanced_box",
+            "voice_engine_combo",
+            "voice_speaker_combo",
+            "udp_spin",
+            "source_combo",
+        ):
+            self.assertFalse(hasattr(dlg, removed_attr))
 
         self.assertEqual(dlg.scale_slider.value(), 110)
+        self.assertEqual(
+            [dlg.outfit_combo.itemData(i) for i in range(dlg.outfit_combo.count())],
+            ["shadow", "arcana_white", "casual"],
+        )
+        self.assertEqual(dlg.outfit_combo.currentData(), "shadow")
+        self.assertGreater(dlg.outfit_combo.view().palette().text().color().lightness(), 200)
         self.assertEqual([dlg.fps_combo.itemData(i) for i in range(dlg.fps_combo.count())], [30, 60, 90])
+        self.assertEqual([dlg.fps_combo.itemText(i) for i in range(dlg.fps_combo.count())], ["30 FPS", "60 FPS", "90 FPS"])
         self.assertEqual(dlg.fps_combo.currentData(), 60)
-        self.assertEqual(dlg.interval_combo.currentData(), 180)
+        # 下拉列表文本颜色必须是亮色，避免深紫背景黑字看不清
+        self.assertGreater(dlg.fps_combo.view().palette().text().color().lightness(), 200)
         self.assertTrue(dlg.chk_lock_pos.isChecked())
         self.assertEqual(dlg.voice_volume_slider.value(), 45)
 
@@ -281,18 +306,19 @@ class PetTests(unittest.TestCase):
             patch("ruruka_pet.ui_pet.save_config"),
             patch("ruruka_pet.ui_pet.set_windows_autostart") as m_auto,
         ):
+            dlg.outfit_combo.setCurrentIndex(dlg.outfit_combo.findData("arcana_white"))
             dlg.scale_slider.setValue(90)
             dlg.fps_combo.setCurrentIndex(dlg.fps_combo.findData(90))
-            dlg.interval_combo.setCurrentIndex(dlg.interval_combo.findData(300))
             dlg.chk_effects.setChecked(False)
             dlg.chk_autostart.setChecked(True)
             dlg.voice_volume_slider.setValue(30)
             dlg._apply_and_close()
             m_auto.assert_called_once_with(True)
 
+        self.assertEqual(cfg.pet_outfit, "arcana_white")
         self.assertEqual(cfg.pet_scale, 0.9)
         self.assertEqual(cfg.animation_fps, 90)
-        self.assertEqual(cfg.refresh_interval_sec, 300)
+        self.assertEqual(cfg.refresh_interval_sec, 60)
         self.assertFalse(cfg.show_magic_circle)
         self.assertFalse(cfg.show_particles)
         self.assertEqual(cfg.voice_volume, 30)
@@ -319,9 +345,12 @@ class PetTests(unittest.TestCase):
                 win.canvas._update_timer_interval()
                 self.assertEqual(win.canvas._anim_timer.interval(), expected_ms)
 
-            # 2D 模式下绘制后应写入缩放缓存
+            # 2D 模式下绘制后应写入立绘/光晕/阴影/魔法阵缓存，降低高帧率 CPU 占用
             win.canvas.repaint()
             self.assertGreater(len(win.canvas._scaled_cache), 0)
+            self.assertGreater(len(win.canvas._glow_cache), 0)
+            self.assertGreater(len(win.canvas._shadow_cache), 0)
+            self.assertGreater(len(win.canvas._magic_circle_cache), 0)
 
             # 锁定位置时拖拽不移动窗口
             drag_moves: list[QPoint] = []

@@ -1,0 +1,2034 @@
+"""森亚露露卡桌宠主界面（PyQt6 透明桌面精灵 + 常态化模型额度看板）。"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import math
+import os
+import random
+import socket
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import (
+    QObject,
+    QPoint,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+    pyqtSignal,
+)
+from PyQt6.QtGui import (
+    QAction,
+    QColor,
+    QCursor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+    QTransform,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSlider,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .autostart import (
+    create_windows_shortcuts,
+    ensure_app_icon,
+    is_windows_autostart_enabled,
+    set_windows_autostart,
+)
+from .character import (
+    CHARACTER_NAME,
+    STARTUP_GREETING_CN,
+    STARTUP_GREETING_JA,
+    MoodState,
+    pick_quote,
+)
+from .config import CONFIG_DIR, PetConfig, save_config
+from .quota_api import (
+    ModelQuota,
+    QuotaBucket,
+    QuotaSnapshot,
+    clear_saved_token,
+    fetch_quota_snapshot,
+    import_local_antigravity_token,
+    load_quota_cache,
+    load_saved_token,
+    refresh_snapshot_countdowns,
+    run_google_oauth_login,
+    summarize_network_error,
+)
+from .sprite_processor import ensure_sprites
+from .voice import (
+    RurukaVoicePlayer,
+    ensure_voice_dirs,
+    open_voices_folder,
+    pick_custom_voice_clip,
+)
+
+LOG_FILE = CONFIG_DIR / "pet.log"
+
+
+def _log(msg: str) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 后台线程 Worker（基于守护线程 + Qt 信号桥接，避免 QThread 销毁崩溃）
+# ---------------------------------------------------------------------------
+
+
+class QuotaWorker(QObject):
+    finished = pyqtSignal(object)
+
+    def __init__(self, cfg: PetConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+
+    def run(self) -> None:
+        try:
+            snapshot = fetch_quota_snapshot(self.cfg)
+        except Exception as exc:
+            _log(f"QuotaWorker error: {exc}")
+            short_msg, detail = summarize_network_error(str(exc))
+            cached = load_quota_cache()
+            if cached is not None:
+                cached.is_offline = True
+                cached.is_cached = True
+                cached.error_message = short_msg
+                cached.error_detail = detail
+                snapshot = cached
+            else:
+                from .quota_api import build_demo_snapshot
+
+                snapshot = build_demo_snapshot(error_message=f"{short_msg} · 联网后自动同步")
+                snapshot.is_offline = True
+                snapshot.error_detail = detail
+        self.finished.emit(snapshot)
+
+
+class AuthWorker(QObject):
+    success = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, mode: str, cfg: PetConfig) -> None:
+        super().__init__()
+        self.mode = mode
+        self.cfg = cfg
+
+    def run(self) -> None:
+        try:
+            if self.mode == "oauth":
+                run_google_oauth_login(self.cfg)
+                self.success.emit("Google 账号授权成功！")
+            elif self.mode == "local":
+                import_local_antigravity_token(self.cfg)
+                self.success.emit("已成功导入本机 Antigravity 登录凭据！")
+        except Exception as exc:
+            _log(f"AuthWorker error: {exc}")
+            self.failed.emit(str(exc))
+
+
+class UdpEventServer(QObject):
+    event_received = pyqtSignal(str, str)
+
+    def __init__(self, port: int) -> None:
+        super().__init__()
+        self.port = port
+        self._stop = threading.Event()
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
+    def _serve(self) -> None:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", self.port))
+            sock.settimeout(1.0)
+            self._sock = sock
+        except OSError:
+            return
+
+        while not self._stop.is_set():
+            try:
+                data, _ = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                text = data.decode("utf-8", errors="ignore").strip()
+                if text.startswith("{"):
+                    obj = json.loads(text)
+                    ev = str(obj.get("event", "")).lower()
+                    msg = str(obj.get("message") or obj.get("msg") or "")
+                else:
+                    ev = text.lower()
+                    msg = ""
+                if ev:
+                    self.event_received.emit(ev, msg)
+            except Exception:
+                continue
+
+
+# ---------------------------------------------------------------------------
+# 粒子与立绘画布
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MagicParticle:
+    angle: float
+    radius_x: float
+    y_offset: float
+    angular_speed: float
+    vy: float
+    life: float
+    max_life: float
+    size: float
+    kind: str  # "star" | "butterfly"
+    hue: QColor
+
+
+class RurukaCanvas(QWidget):
+    """露露卡 3D 感透明立体绘制区：3D 透视呼吸摇曳、鼠标视差、立体投影与前后环绕粒子。"""
+
+    clicked = pyqtSignal()
+    double_clicked = pyqtSignal()
+    drag_started = pyqtSignal()
+    drag_moved = pyqtSignal(QPoint)
+    drag_ended = pyqtSignal()
+    context_requested = pyqtSignal(QPoint)
+
+    def __init__(self, sprite_paths: dict[str, Path], cfg: PetConfig, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.cfg = cfg
+        self.sprite_paths = sprite_paths
+        self.pixmaps: dict[str, QPixmap] = {}
+        self._scaled_cache: dict[tuple[str, int, int, float], QPixmap] = {}
+        self._reload_pixmaps()
+
+        self.mood: MoodState = "idle"
+        self.hovered = False
+        self._phase = 0.0
+        self._circle_angle = 0.0
+        self._tilt_x = 0.0
+        self._tilt_y = 0.0
+        self._target_tilt_x = 0.0
+        self._target_tilt_y = 0.0
+        self._particles: list[MagicParticle] = []
+        self._drag_origin_global: QPoint | None = None
+        self._dragging = False
+        self._last_tick = time.monotonic()
+
+        self.setMouseTracking(True)
+        self._apply_size()
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.timeout.connect(self._tick)
+        self._update_timer_interval()
+
+    def _update_timer_interval(self) -> None:
+        """按交互状态与可见性动态调节帧率：隐藏停帧、待机省电、悬停顺滑。"""
+        if not self.isVisible():
+            if self._anim_timer.isActive():
+                self._anim_timer.stop()
+            return
+        if self.hovered or self._dragging:
+            interval = 33  # ~30 FPS 悬停/拖拽顺滑响应
+        elif (
+            self.cfg.render_style == "2d"
+            and not self.cfg.show_particles
+            and not self.cfg.show_magic_circle
+        ):
+            interval = 75  # ~13 FPS 静态2D省电待机
+        else:
+            interval = 55  # ~18 FPS 常规省电呼吸
+        if self._anim_timer.interval() != interval or not self._anim_timer.isActive():
+            self._anim_timer.start(interval)
+
+    def showEvent(self, event: Any) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._last_tick = time.monotonic()
+        self._update_timer_interval()
+
+    def hideEvent(self, event: Any) -> None:  # noqa: N802
+        if self._anim_timer.isActive():
+            self._anim_timer.stop()
+        super().hideEvent(event)
+
+    def _reload_pixmaps(self) -> None:
+        self.pixmaps.clear()
+        self._scaled_cache.clear()
+        for key, path in self.sprite_paths.items():
+            pm = QPixmap(str(path))
+            if not pm.isNull():
+                self.pixmaps[key] = pm
+
+    def update_sprites(self, sprite_paths: dict[str, Path]) -> None:
+        self.sprite_paths = sprite_paths
+        self._reload_pixmaps()
+        self._apply_size()
+        self.update()
+
+    def _apply_size(self) -> None:
+        scale = max(0.65, min(1.5, self.cfg.pet_scale))
+        w = int(250 * scale)
+        h = int(275 * scale)
+        self.setFixedSize(w, h)
+
+    def set_scale(self, scale: float) -> None:
+        self.cfg.pet_scale = scale
+        self._scaled_cache.clear()
+        self._apply_size()
+        self.update()
+
+    def set_mood(self, mood: MoodState) -> None:
+        self.mood = mood
+        self.update()
+
+    def _active_key_and_pixmap(self) -> tuple[str, QPixmap | None]:
+        if self.cfg.card_mode and "card" in self.pixmaps:
+            return "card", self.pixmaps["card"]
+        if self.mood in self.pixmaps:
+            return self.mood, self.pixmaps[self.mood]
+        if "idle" in self.pixmaps:
+            return "idle", self.pixmaps["idle"]
+        if "card" in self.pixmaps:
+            return "card", self.pixmaps["card"]
+        return "", None
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        dt = max(0.016, min(0.12, now - self._last_tick))
+        self._last_tick = now
+        step = dt / 0.033
+
+        self._phase += 0.07 * step
+        self._circle_angle = (self._circle_angle + 0.6 * step) % 360.0
+
+        # 平滑插值 3D 鼠标视差 + 待机微幅空间呼吸摇曳
+        if self.cfg.render_style != "2d":
+            idle_yaw = math.sin(self._phase * 0.45) * 4.0
+            idle_pitch = math.cos(self._phase * 0.35) * 1.8
+            goal_y = (self._target_tilt_y if self.hovered else 0.0) + idle_yaw
+            goal_x = (self._target_tilt_x if self.hovered else 0.0) + idle_pitch
+            lerp = min(1.0, 0.14 * step)
+            self._tilt_y += (goal_y - self._tilt_y) * lerp
+            self._tilt_x += (goal_x - self._tilt_x) * lerp
+
+        if self.cfg.show_particles:
+            if len(self._particles) < 16 and random.random() < min(0.6, 0.25 * step):
+                w, h = self.width(), self.height()
+                colors = [
+                    QColor(216, 165, 255, 225),
+                    QColor(246, 206, 118, 225),
+                    QColor(186, 110, 255, 215),
+                ]
+                self._particles.append(
+                    MagicParticle(
+                        angle=random.uniform(0.0, math.tau),
+                        radius_x=random.uniform(w * 0.22, w * 0.39),
+                        y_offset=random.uniform(h * 0.48, h * 0.84),
+                        angular_speed=random.choice((-1.0, 1.0)) * random.uniform(0.025, 0.052),
+                        vy=random.uniform(-0.95, -0.35),
+                        life=0.0,
+                        max_life=random.uniform(45.0, 80.0),
+                        size=random.uniform(3.5, 7.0),
+                        kind="butterfly" if random.random() < 0.38 else "star",
+                        hue=random.choice(colors),
+                    )
+                )
+            alive: list[MagicParticle] = []
+            for p in self._particles:
+                p.angle += p.angular_speed * step
+                p.y_offset += p.vy * step
+                p.life += step
+                if p.life < p.max_life:
+                    alive.append(p)
+            self._particles = alive
+        else:
+            self._particles.clear()
+
+        self.update()
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        w, h = self.width(), self.height()
+        cx, cy_circle = w / 2.0, h * 0.84
+
+        # 1. 角色浮动与高度差
+        bob = math.sin(self._phase) * 4.5
+        if self.hovered:
+            bob -= 4.5
+
+        # 2. 脚下暗影奥秘魔法阵 + 立体投影
+        if self.cfg.show_magic_circle:
+            self._draw_magic_circle(painter, cx, cy_circle, w * 0.35, w * 0.105)
+
+        shadow_scale = 1.0 - (bob * 0.015)
+        shadow_grad = QRadialGradient(cx, cy_circle, w * 0.22 * shadow_scale)
+        shadow_grad.setColorAt(0.0, QColor(12, 6, 28, 125))
+        shadow_grad.setColorAt(0.65, QColor(32, 16, 68, 55))
+        shadow_grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(shadow_grad)
+        painter.drawEllipse(
+            QRectF(
+                cx - w * 0.22 * shadow_scale,
+                cy_circle - h * 0.04 * shadow_scale,
+                w * 0.44 * shadow_scale,
+                h * 0.08 * shadow_scale,
+            )
+        )
+
+        # 3. 背面环绕粒子 (z < 0)
+        for p in self._particles:
+            if math.sin(p.angle) < 0:
+                self._paint_particle(painter, cx, p)
+
+        # 4. 3D 透视变换绘制露露卡本体（直接从高分辨率原图采样以保持 3D 细节锐利）
+        key, pm = self._active_key_and_pixmap()
+        if pm is not None:
+            max_h = int(h * 0.88)
+            max_w = int(w * 0.90)
+            target_size = pm.size().scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio)
+            tw, th = target_size.width(), target_size.height()
+
+            px = (w - tw) / 2.0
+            py = (h - th) * 0.50 + bob
+
+            # 背后淡淡紫金体积光晕
+            glow_color = QColor(245, 92, 138, 60) if self.mood == "alert" else QColor(168, 92, 255, 62)
+            grad = QRadialGradient(w / 2.0, h * 0.48 + bob, w * 0.37)
+            grad.setColorAt(0.0, glow_color)
+            grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+            painter.setBrush(grad)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QRectF(w * 0.13, h * 0.12 + bob, w * 0.74, h * 0.72))
+
+            painter.save()
+            if self.cfg.render_style != "2d":
+                center_x = px + tw / 2.0
+                center_y = py + th / 2.0
+                t = QTransform()
+                t.translate(center_x, center_y)
+                t.rotate(self._tilt_y, Qt.Axis.YAxis)
+                t.rotate(self._tilt_x, Qt.Axis.XAxis)
+                t.translate(-center_x, -center_y)
+                painter.setTransform(t, combine=True)
+                painter.drawPixmap(QRectF(px, py, tw, th), pm, QRectF(pm.rect()))
+            else:
+                dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+                cache_key = (key, tw, th, dpr)
+                scaled = self._scaled_cache.get(cache_key)
+                if scaled is None:
+                    scaled = pm.scaled(
+                        max(1, int(round(tw * dpr))),
+                        max(1, int(round(th * dpr))),
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    scaled.setDevicePixelRatio(dpr)
+                    self._scaled_cache[cache_key] = scaled
+                painter.drawPixmap(QPoint(int(round(px)), int(round(py))), scaled)
+            painter.restore()
+        else:
+            painter.setBrush(QColor(34, 22, 60, 220))
+            painter.setPen(QPen(QColor(225, 185, 95), 2))
+            painter.drawEllipse(QRectF(w * 0.25, h * 0.2 + bob, w * 0.5, w * 0.5))
+            painter.setPen(QColor(245, 232, 255))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "森亚露露卡\n(等待加载立绘)")
+
+        # 5. 前面环绕粒子 (z >= 0)
+        for p in self._particles:
+            if math.sin(p.angle) >= 0:
+                self._paint_particle(painter, cx, p)
+
+    def _paint_particle(self, painter: QPainter, cx: float, p: MagicParticle) -> None:
+        depth = math.sin(p.angle)  # -1(后) ~ +1(前)
+        px = cx + math.cos(p.angle) * p.radius_x
+        py = p.y_offset + depth * 9.0
+        scale = 0.72 + 0.38 * ((depth + 1.0) / 2.0)
+        alpha = int(255 * math.sin(math.pi * (p.life / p.max_life)) * (0.65 + 0.35 * ((depth + 1.0) / 2.0)))
+        col = QColor(p.hue)
+        col.setAlpha(max(0, min(255, alpha)))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(col)
+        if p.kind == "star":
+            self._draw_four_point_star(painter, px, py, p.size * scale)
+        else:
+            self._draw_tiny_butterfly(painter, px, py, p.size * scale)
+
+    def _draw_magic_circle(
+        self, painter: QPainter, cx: float, cy: float, rx: float, ry: float
+    ) -> None:
+        painter.save()
+        painter.translate(cx, cy)
+        painter.scale(1.0, ry / max(1.0, rx))
+        painter.rotate(self._circle_angle)
+
+        ring_color = QColor(240, 96, 146, 175) if self.mood == "alert" else QColor(182, 114, 255, 165)
+        gold_color = QColor(235, 195, 108, 170)
+
+        painter.setBrush(QColor(115, 55, 200, 32))
+        painter.setPen(QPen(ring_color, 2.0))
+        painter.drawEllipse(QRectF(-rx, -rx, rx * 2, rx * 2))
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(gold_color, 1.4, Qt.PenStyle.DashLine))
+        r_inner = rx * 0.80
+        painter.drawEllipse(QRectF(-r_inner, -r_inner, r_inner * 2, r_inner * 2))
+
+        # 六芒星几何线
+        painter.setPen(QPen(gold_color, 1.3))
+        for offset_deg in (0, 60):
+            path = QPainterPath()
+            for i in range(4):
+                ang = math.radians(offset_deg + i * 120)
+                pt_x = math.cos(ang) * r_inner * 0.92
+                pt_y = math.sin(ang) * r_inner * 0.92
+                if i == 0:
+                    path.moveTo(pt_x, pt_y)
+                else:
+                    path.lineTo(pt_x, pt_y)
+            painter.drawPath(path)
+
+        painter.restore()
+
+    @staticmethod
+    def _draw_four_point_star(painter: QPainter, x: float, y: float, r: float) -> None:
+        path = QPainterPath()
+        path.moveTo(x, y - r)
+        path.lineTo(x + r * 0.28, y - r * 0.28)
+        path.lineTo(x + r, y)
+        path.lineTo(x + r * 0.28, y + r * 0.28)
+        path.lineTo(x, y + r)
+        path.lineTo(x - r * 0.28, y + r * 0.28)
+        path.lineTo(x - r, y)
+        path.lineTo(x - r * 0.28, y - r * 0.28)
+        path.closeSubpath()
+        painter.drawPath(path)
+
+    @staticmethod
+    def _draw_tiny_butterfly(painter: QPainter, x: float, y: float, r: float) -> None:
+        painter.drawEllipse(QRectF(x - r, y - r * 0.55, r * 0.95, r * 0.75))
+        painter.drawEllipse(QRectF(x + r * 0.05, y - r * 0.55, r * 0.95, r * 0.75))
+        painter.drawEllipse(QRectF(x - r * 0.75, y + r * 0.05, r * 0.72, r * 0.55))
+        painter.drawEllipse(QRectF(x + r * 0.03, y + r * 0.05, r * 0.72, r * 0.55))
+
+    def enterEvent(self, event: Any) -> None:  # noqa: N802
+        self.hovered = True
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor
+            if self.cfg.lock_position
+            else Qt.CursorShape.OpenHandCursor
+        )
+        self._update_timer_interval()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:  # noqa: N802
+        self.hovered = False
+        self.unsetCursor()
+        self._update_timer_interval()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: Any) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_origin_global = event.globalPosition().toPoint()
+            self._dragging = False
+            self.setCursor(
+                Qt.CursorShape.PointingHandCursor
+                if self.cfg.lock_position
+                else Qt.CursorShape.ClosedHandCursor
+            )
+        elif event.button() == Qt.MouseButton.RightButton:
+            self.context_requested.emit(event.globalPosition().toPoint())
+
+    def mouseMoveEvent(self, event: Any) -> None:  # noqa: N802
+        pos = event.position()
+        nx = (pos.x() / max(1, self.width()) - 0.5) * 2.0
+        ny = (pos.y() / max(1, self.height()) - 0.5) * 2.0
+        self._target_tilt_y = max(-1.0, min(1.0, nx)) * 11.0
+        self._target_tilt_x = max(-1.0, min(1.0, -ny)) * 7.0
+        if (
+            not self.cfg.lock_position
+            and self._drag_origin_global is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+        ):
+            cur = event.globalPosition().toPoint()
+            delta = cur - self._drag_origin_global
+            if not self._dragging and delta.manhattanLength() > 5:
+                self._dragging = True
+                self.drag_started.emit()
+            if self._dragging:
+                self.drag_moved.emit(delta)
+                self._drag_origin_global = cur
+
+    def mouseReleaseEvent(self, event: Any) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setCursor(
+                Qt.CursorShape.PointingHandCursor
+                if self.cfg.lock_position
+                else Qt.CursorShape.OpenHandCursor
+            )
+            was_dragging = self._dragging
+            self._drag_origin_global = None
+            self._dragging = False
+            self._update_timer_interval()
+            if was_dragging:
+                self.drag_ended.emit()
+            else:
+                self.clicked.emit()
+
+    def mouseDoubleClickEvent(self, event: Any) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+
+
+# ---------------------------------------------------------------------------
+# 常态化模型额度看板（带模型选择框）
+# ---------------------------------------------------------------------------
+
+
+def _pct_color(pct: float) -> str:
+    if pct <= 0:
+        return "#fb7185"
+    if pct <= 20:
+        return "#f43f5e"
+    if pct <= 50:
+        return "#fbbf24"
+    return "#c084fc"
+
+
+def _progressbar_qss(pct: float) -> str:
+    if pct <= 20:
+        chunk = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #e11d48, stop:1 #fb7185)"
+    elif pct <= 50:
+        chunk = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #d97706, stop:1 #fcd34d)"
+    else:
+        chunk = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7c3aed, stop:0.6 #a855f7, stop:1 #f5d076)"
+    return (
+        "QProgressBar { background-color: rgba(255, 255, 255, 0.08); border-radius: 3px; border: none; }"
+        f"QProgressBar::chunk {{ background: {chunk}; border-radius: 3px; }}"
+    )
+
+
+class QuotaGroupCard(QFrame):
+    """单个模型配额组卡片（显示组标题 + 周限额/5小时限额与紫金能量条）。"""
+
+    clicked = pyqtSignal(str)
+
+    def __init__(self, model: ModelQuota, selected: bool, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.model_id = model.model_id
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setObjectName("ModelRowSelected" if selected else "ModelRow")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(9, 5, 9, 6)
+        layout.setSpacing(3)
+
+        title_lbl = QLabel(model.display_name)
+        title_lbl.setStyleSheet("color: #faf5ff; font-size: 11px; font-weight: 700;")
+        layout.addWidget(title_lbl)
+
+        buckets = model.buckets or [
+            QuotaBucket(
+                bucket_id=model.model_id,
+                window="other",
+                label="当前限额",
+                remaining_pct=model.remaining_pct,
+                reset_time_iso=model.reset_time_iso,
+                reset_countdown=model.reset_countdown,
+                is_exhausted=model.is_exhausted,
+            )
+        ]
+
+        for idx, b in enumerate(buckets):
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 2 if idx > 0 else 0, 0, 0)
+            row.setSpacing(6)
+
+            lbl = QLabel(b.label)
+            lbl.setStyleSheet("color: #d6cae9; font-size: 10px;")
+
+            row.addWidget(lbl)
+            row.addStretch(1)
+
+            show_reset = (
+                b.reset_countdown
+                and b.reset_countdown != "未知"
+                and (b.window == "weekly" or b.remaining_pct < 100.0)
+            )
+            if show_reset:
+                reset_lbl = QLabel(f"⏳ {b.reset_countdown}")
+                reset_lbl.setStyleSheet("color: #9e8ec2; font-size: 10px;")
+                row.addWidget(reset_lbl)
+
+            pct_txt = QLabel(f"{b.remaining_pct:.0f}%")
+            pct_txt.setStyleSheet(
+                f"color: {_pct_color(b.remaining_pct)}; font-size: 11px; font-weight: 800;"
+            )
+            row.addWidget(pct_txt)
+            layout.addLayout(row)
+
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(int(round(b.remaining_pct)))
+            bar.setTextVisible(False)
+            bar.setFixedHeight(6)
+            bar.setStyleSheet(_progressbar_qss(b.remaining_pct))
+            layout.addWidget(bar)
+
+    def mousePressEvent(self, event: Any) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.model_id)
+        super().mousePressEvent(event)
+
+
+class QuotaDockWidget(QFrame):
+    """常驻桌宠下方的模型额度选择器与极简分组看板。"""
+
+    model_changed = pyqtSignal(str)
+    refresh_requested = pyqtSignal()
+    settings_requested = pyqtSignal()
+    toggle_expand_requested = pyqtSignal(bool)
+    hide_dock_requested = pyqtSignal()
+
+    def __init__(self, cfg: PetConfig, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.cfg = cfg
+        self.snapshot: QuotaSnapshot | None = None
+        self._suppress_combo_signal = False
+        self.setObjectName("QuotaDock")
+        self.setFixedWidth(276)
+
+        self.setStyleSheet(
+            """
+            QFrame#QuotaDock {
+                background-color: rgba(20, 14, 38, 232);
+                border: 1.5px solid rgba(212, 170, 92, 0.78);
+                border-radius: 14px;
+            }
+            QFrame#ModelRow {
+                background-color: rgba(255, 255, 255, 0.04);
+                border: 1px solid rgba(168, 85, 247, 0.22);
+                border-radius: 9px;
+            }
+            QFrame#ModelRow:hover {
+                background-color: rgba(168, 85, 247, 0.14);
+            }
+            QFrame#ModelRowSelected {
+                background-color: rgba(147, 51, 234, 0.20);
+                border: 1px solid rgba(235, 195, 110, 0.78);
+                border-radius: 9px;
+            }
+            QComboBox {
+                background-color: rgba(34, 24, 64, 240);
+                color: #faf5ff;
+                border: 1px solid rgba(196, 152, 74, 0.7);
+                border-radius: 8px;
+                padding: 4px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QComboBox:hover {
+                border-color: #f3c96b;
+            }
+            QComboBox::drop-down {
+                border: none;
+                width: 24px;
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+            }
+            QComboBox::down-arrow {
+                image: none;
+                width: 0px;
+                height: 0px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #1a1230;
+                color: #f5ebff;
+                selection-background-color: #6d28d9;
+                selection-color: #fff7d6;
+                border: 1px solid #c99d4a;
+                outline: 0;
+            }
+            QPushButton#DockBtn {
+                background-color: rgba(255, 255, 255, 0.06);
+                color: #f3e8ff;
+                border: 1px solid rgba(192, 132, 252, 0.35);
+                border-radius: 6px;
+                font-size: 11px;
+                padding: 2px 6px;
+            }
+            QPushButton#DockBtn:hover {
+                background-color: rgba(168, 85, 247, 0.28);
+                border-color: #e9c46a;
+            }
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 8, 10, 8)
+        root.setSpacing(6)
+
+        # Header（无多余标题字样）
+        header = QHBoxLayout()
+        header.setSpacing(5)
+        self.tier_pill = QLabel("DEMO")
+        self.tier_pill.setStyleSheet(
+            "background-color: rgba(168, 85, 247, 0.28); color: #e9d5ff;"
+            "border: 1px solid rgba(216, 180, 254, 0.45); border-radius: 5px;"
+            "padding: 1px 6px; font-size: 9px; font-weight: 700;"
+        )
+
+        self.btn_refresh = QPushButton("↻")
+        self.btn_refresh.setObjectName("DockBtn")
+        self.btn_refresh.setToolTip("立即刷新模型额度")
+        self.btn_refresh.setFixedSize(24, 22)
+        self.btn_refresh.clicked.connect(self.refresh_requested.emit)
+
+        self.btn_expand = QPushButton("▴")
+        self.btn_expand.setObjectName("DockBtn")
+        self.btn_expand.setToolTip("切换：全部模型组 / 仅看当前选中组")
+        self.btn_expand.setFixedSize(24, 22)
+        self.btn_expand.clicked.connect(self._on_toggle_expand)
+
+        self.btn_hide = QPushButton("—")
+        self.btn_hide.setObjectName("DockBtn")
+        self.btn_hide.setToolTip("收起额度面板（右键露露卡可随时展开）")
+        self.btn_hide.setFixedSize(24, 22)
+        self.btn_hide.clicked.connect(self.hide_dock_requested.emit)
+
+        self.btn_settings = QPushButton("⚙")
+        self.btn_settings.setObjectName("DockBtn")
+        self.btn_settings.setToolTip("桌宠设置")
+        self.btn_settings.setFixedSize(24, 22)
+        self.btn_settings.clicked.connect(self.settings_requested.emit)
+
+        header.addWidget(self.tier_pill)
+        header.addStretch(1)
+        header.addWidget(self.btn_refresh)
+        header.addWidget(self.btn_expand)
+        header.addWidget(self.btn_hide)
+        header.addWidget(self.btn_settings)
+        root.addLayout(header)
+
+        # 精简模型组选择框（仅保留大类组）
+        self.model_combo = QComboBox()
+        self.model_combo.setToolTip("选择重点关注的模型配额组")
+        self.model_combo.currentIndexChanged.connect(self._on_combo_changed)
+        combo_arrow = QLabel("▾", self.model_combo)
+        combo_arrow.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        combo_arrow.setStyleSheet("color: #f5d076; font-size: 12px; font-weight: 700; background: transparent;")
+        combo_row_overlay = QHBoxLayout(self.model_combo)
+        combo_row_overlay.setContentsMargins(0, 0, 8, 0)
+        combo_row_overlay.addStretch(1)
+        combo_row_overlay.addWidget(combo_arrow)
+        root.addWidget(self.model_combo)
+
+        # 模型组使用量卡片区（直接对齐截图样式，无多余进度条重复）
+        self.groups_container = QWidget()
+        self.groups_container.setStyleSheet("background: transparent;")
+        self.all_layout = QVBoxLayout(self.groups_container)
+        self.all_layout.setContentsMargins(0, 0, 0, 0)
+        self.all_layout.setSpacing(5)
+        root.addWidget(self.groups_container)
+
+        # 底部精简单行同步提示（不显示邮箱，不撑爆高度）
+        self.status_lbl = QLabel("正在连接...")
+        self.status_lbl.setWordWrap(False)
+        self.status_lbl.setStyleSheet("color: #a993cb; font-size: 10px;")
+        self.status_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        root.addWidget(self.status_lbl)
+
+        self._update_expand_icon()
+
+    def _update_expand_icon(self) -> None:
+        self.btn_expand.setText("▾" if self.cfg.compact_single_group else "▴")
+
+    def _on_toggle_expand(self) -> None:
+        self.cfg.compact_single_group = not self.cfg.compact_single_group
+        save_config(self.cfg)
+        self._update_expand_icon()
+        self._rebuild_all_models_list()
+        self.toggle_expand_requested.emit(not self.cfg.compact_single_group)
+
+    def _on_combo_changed(self, index: int) -> None:
+        if self._suppress_combo_signal or index < 0:
+            return
+        model_id = self.model_combo.itemData(index)
+        if isinstance(model_id, str) and model_id:
+            self.cfg.selected_model_id = model_id
+            save_config(self.cfg)
+            self._rebuild_all_models_list()
+            self.model_changed.emit(model_id)
+
+    def select_model(self, model_id: str) -> None:
+        idx = self.model_combo.findData(model_id)
+        if idx >= 0:
+            self.model_combo.setCurrentIndex(idx)
+
+    def set_loading(self) -> None:
+        self.btn_refresh.setEnabled(False)
+        self.status_lbl.setText("⏳ 正在同步使用量...")
+
+    def update_snapshot(self, snapshot: QuotaSnapshot) -> None:
+        self.btn_refresh.setEnabled(True)
+        self.snapshot = snapshot
+
+        if snapshot.is_offline:
+            self.tier_pill.setText("离线")
+            self.tier_pill.setToolTip(
+                f"{snapshot.plan_tier} · 离线缓存" if snapshot.plan_tier and not snapshot.is_demo else "当前未联网"
+            )
+            self.tier_pill.setStyleSheet(
+                "background-color: rgba(148, 163, 184, 0.22); color: #cbd5e1;"
+                "border: 1px solid rgba(148, 163, 184, 0.45); border-radius: 5px;"
+                "padding: 1px 6px; font-size: 9px; font-weight: 700;"
+            )
+        elif snapshot.is_demo:
+            self.tier_pill.setText(snapshot.plan_tier or "DEMO")
+            self.tier_pill.setToolTip("演示数据")
+            self.tier_pill.setStyleSheet(
+                "background-color: rgba(245, 158, 11, 0.22); color: #fde68a;"
+                "border: 1px solid rgba(251, 191, 36, 0.55); border-radius: 5px;"
+                "padding: 1px 5px; font-size: 9px; font-weight: 700;"
+            )
+        else:
+            self.tier_pill.setText(snapshot.plan_tier or "ACTIVE")
+            self.tier_pill.setToolTip("实时同步")
+            self.tier_pill.setStyleSheet(
+                "background-color: rgba(16, 185, 129, 0.22); color: #a7f3d0;"
+                "border: 1px solid rgba(52, 211, 153, 0.55); border-radius: 5px;"
+                "padding: 1px 5px; font-size: 9px; font-weight: 700;"
+            )
+
+        self._suppress_combo_signal = True
+        self.model_combo.clear()
+        for m in snapshot.models:
+            self.model_combo.addItem(f"{m.display_name}  ({m.remaining_pct:.0f}%)", m.model_id)
+
+        target_idx = 0
+        if self.cfg.selected_model_id:
+            found = self.model_combo.findData(self.cfg.selected_model_id)
+            if found >= 0:
+                target_idx = found
+        if self.model_combo.count() > 0:
+            self.model_combo.setCurrentIndex(target_idx)
+            chosen = self.model_combo.itemData(target_idx)
+            if isinstance(chosen, str):
+                self.cfg.selected_model_id = chosen
+        self._suppress_combo_signal = False
+
+        self._rebuild_all_models_list()
+
+        ts = time.strftime("%H:%M", time.localtime(snapshot.fetched_at))
+        if snapshot.is_offline and snapshot.is_cached:
+            reason = snapshot.error_message or "未联网"
+            if reason == "登录已过期":
+                self.status_lbl.setText("⚠ 登录已过期 · 点击重新登录")
+            else:
+                self.status_lbl.setText(f"☁ {reason} · 上次同步 {ts}")
+            self.status_lbl.setToolTip(f"{reason}，联网后自动恢复同步（点击打开设置）")
+        elif snapshot.is_offline:
+            short = snapshot.error_message or "未联网 · 联网后自动同步"
+            self.status_lbl.setText(f"☁ {short}")
+            self.status_lbl.setToolTip("当前未联网，联网后将自动同步真实额度")
+        elif snapshot.error_message:
+            short = snapshot.error_message.splitlines()[0][:28]
+            self.status_lbl.setText(short)
+            self.status_lbl.setToolTip("点击打开设置")
+        elif snapshot.is_demo:
+            self.status_lbl.setText(f"演示数据 · {ts}")
+            self.status_lbl.setToolTip("点击连接真实账号")
+        else:
+            self.status_lbl.setText(f"✓ 已同步 · {ts}")
+            self.status_lbl.setToolTip("实时同步正常（点击打开设置）")
+
+    def refresh_countdowns(self) -> None:
+        """在不联网的情况下原地更新已显示额度的重置倒计时。"""
+        if not self.snapshot or not self.snapshot.models:
+            return
+        refresh_snapshot_countdowns(self.snapshot)
+        self._rebuild_all_models_list()
+
+    def current_model(self) -> ModelQuota | None:
+        if not self.snapshot or not self.snapshot.models:
+            return None
+        for m in self.snapshot.models:
+            if m.model_id == self.cfg.selected_model_id:
+                return m
+        return self.snapshot.models[0]
+
+    def _rebuild_all_models_list(self) -> None:
+        while self.all_layout.count():
+            item = self.all_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        if not self.snapshot or not self.snapshot.models:
+            return
+
+        if self.cfg.compact_single_group:
+            cur = self.current_model()
+            items = [cur] if cur is not None else [self.snapshot.models[0]]
+        else:
+            items = self.snapshot.models
+
+        for m in items:
+            card = QuotaGroupCard(m, selected=(m.model_id == self.cfg.selected_model_id))
+            card.clicked.connect(self.select_model)
+            self.all_layout.addWidget(card)
+        self.groups_container.adjustSize()
+        self.adjustSize()
+
+    def mousePressEvent(self, event: Any) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.status_lbl.underMouse():
+            self.settings_requested.emit()
+        super().mousePressEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# 登录与设置弹窗
+# ---------------------------------------------------------------------------
+
+
+class SettingsDialog(QDialog):
+    """精简单页桌宠设置：只保留高频刚需项，高级网络代理默认折叠收起。"""
+
+    config_applied = pyqtSignal()
+    auth_completed = pyqtSignal()
+
+    def __init__(self, cfg: PetConfig, parent: QWidget | None = None) -> None:
+        super().__init__(None)
+        self.cfg = cfg
+        self._auth_thread: threading.Thread | None = None
+        self._auth_worker: AuthWorker | None = None
+        self._preview_player: RurukaVoicePlayer | None = None
+        self._initial_autostart = is_windows_autostart_enabled()
+
+        self.setWindowTitle(f"{CHARACTER_NAME} · 桌宠设置")
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowCloseButtonHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setFixedWidth(400)
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #160f29;
+                color: #f4ecff;
+                font-size: 12px;
+            }
+            QLabel { color: #e9ddff; }
+            QLabel#SectionTitle {
+                color: #f5d076;
+                font-size: 11px;
+                font-weight: 700;
+                padding-top: 2px;
+            }
+            QFrame#SectionCard {
+                background-color: rgba(255, 255, 255, 0.04);
+                border: 1px solid rgba(168, 85, 247, 0.28);
+                border-radius: 9px;
+            }
+            QLineEdit, QComboBox {
+                background-color: #241942;
+                color: #faf5ff;
+                border: 1px solid #8a64d6;
+                border-radius: 6px;
+                padding: 4px 8px;
+            }
+            QPushButton {
+                background-color: #5b21b6;
+                color: #fff7ed;
+                border: 1px solid #d4a64a;
+                border-radius: 7px;
+                padding: 5px 10px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background-color: #7c3aed; }
+            QPushButton:disabled { background-color: #362954; color: #9c8bb8; }
+            QPushButton#SubtleBtn {
+                background-color: rgba(255, 255, 255, 0.06);
+                color: #e9ddff;
+                border: 1px solid rgba(192, 132, 252, 0.35);
+                font-weight: 500;
+            }
+            QPushButton#SubtleBtn:hover {
+                background-color: rgba(168, 85, 247, 0.25);
+                border-color: #e9c46a;
+            }
+            QPushButton#LinkToggle {
+                background: transparent;
+                border: none;
+                color: #b49fd6;
+                text-align: left;
+                padding: 2px 0px;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QPushButton#LinkToggle:hover { color: #f5d076; }
+            QCheckBox { color: #f3e8ff; spacing: 6px; }
+            """
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
+
+        # ---- 1. 账号状态 ----
+        auth_card = QFrame()
+        auth_card.setObjectName("SectionCard")
+        auth_lay = QVBoxLayout(auth_card)
+        auth_lay.setContentsMargins(10, 8, 10, 8)
+        auth_lay.setSpacing(6)
+
+        self.auth_status_lbl = QLabel()
+        auth_lay.addWidget(self.auth_status_lbl)
+
+        auth_btns = QHBoxLayout()
+        auth_btns.setSpacing(6)
+        self.btn_local = QPushButton("📥 从本机导入")
+        self.btn_local.setObjectName("SubtleBtn")
+        self.btn_local.clicked.connect(lambda: self._start_auth("local"))
+        self.btn_oauth = QPushButton("🔑 浏览器登录")
+        self.btn_oauth.setObjectName("SubtleBtn")
+        self.btn_oauth.clicked.connect(lambda: self._start_auth("oauth"))
+        auth_btns.addWidget(self.btn_local)
+        auth_btns.addWidget(self.btn_oauth)
+        auth_lay.addLayout(auth_btns)
+        layout.addWidget(auth_card)
+        self._refresh_auth_label()
+
+        # ---- 2. 外观与常驻 ----
+        appear_card = QFrame()
+        appear_card.setObjectName("SectionCard")
+        appear_lay = QVBoxLayout(appear_card)
+        appear_lay.setContentsMargins(10, 8, 10, 8)
+        appear_lay.setSpacing(8)
+
+        lbl_appear = QLabel("外观与窗口")
+        lbl_appear.setObjectName("SectionTitle")
+        appear_lay.addWidget(lbl_appear)
+
+        form = QFormLayout()
+        form.setSpacing(7)
+
+        self.style_combo = QComboBox()
+        self.style_combo.addItem("3D 立体模型", "3d")
+        self.style_combo.addItem("2D 萌系画风", "2d")
+        style_idx = self.style_combo.findData(self.cfg.render_style)
+        if style_idx >= 0:
+            self.style_combo.setCurrentIndex(style_idx)
+        form.addRow("角色风格:", self.style_combo)
+
+        scale_row = QHBoxLayout()
+        self.scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self.scale_slider.setRange(70, 140)
+        self.scale_slider.setSingleStep(5)
+        init_scale = max(70, min(140, int(round(self.cfg.pet_scale * 100))))
+        self.scale_slider.setValue(init_scale)
+        self.scale_val_lbl = QLabel(f"{init_scale}%")
+        self.scale_val_lbl.setFixedWidth(38)
+        self.scale_slider.valueChanged.connect(lambda v: self.scale_val_lbl.setText(f"{v}%"))
+        scale_row.addWidget(self.scale_slider)
+        scale_row.addWidget(self.scale_val_lbl)
+        form.addRow("桌宠大小:", scale_row)
+
+        self.interval_combo = QComboBox()
+        presets = [(60, "每 1 分钟"), (180, "每 3 分钟"), (300, "每 5 分钟"), (600, "每 10 分钟")]
+        cur_sec = max(15, int(self.cfg.refresh_interval_sec))
+        if cur_sec not in {sec for sec, _ in presets}:
+            presets.insert(0, (cur_sec, f"每 {cur_sec} 秒"))
+        for sec, label in presets:
+            self.interval_combo.addItem(label, sec)
+        iv_idx = self.interval_combo.findData(cur_sec)
+        if iv_idx >= 0:
+            self.interval_combo.setCurrentIndex(iv_idx)
+        form.addRow("刷新频率:", self.interval_combo)
+
+        appear_lay.addLayout(form)
+
+        chk_grid = QGridLayout()
+        chk_grid.setHorizontalSpacing(10)
+        chk_grid.setVerticalSpacing(6)
+        self.chk_ontop = QCheckBox("窗口始终置顶")
+        self.chk_ontop.setChecked(self.cfg.always_on_top)
+        self.chk_autostart = QCheckBox("开机自动启动")
+        self.chk_autostart.setChecked(self._initial_autostart)
+        self.chk_effects = QCheckBox("魔法阵与星芒特效")
+        self.chk_effects.setChecked(self.cfg.show_magic_circle or self.cfg.show_particles)
+        self.chk_lock_pos = QCheckBox("锁定位置（防误拖）")
+        self.chk_lock_pos.setChecked(self.cfg.lock_position)
+
+        chk_grid.addWidget(self.chk_ontop, 0, 0)
+        chk_grid.addWidget(self.chk_autostart, 0, 1)
+        chk_grid.addWidget(self.chk_effects, 1, 0)
+        chk_grid.addWidget(self.chk_lock_pos, 1, 1)
+        appear_lay.addLayout(chk_grid)
+        layout.addWidget(appear_card)
+
+        # ---- 3. 日语原声与快捷方式 ----
+        voice_card = QFrame()
+        voice_card.setObjectName("SectionCard")
+        voice_lay = QVBoxLayout(voice_card)
+        voice_lay.setContentsMargins(10, 8, 10, 8)
+        voice_lay.setSpacing(7)
+
+        lbl_voice = QLabel("日语原声与独立启动")
+        lbl_voice.setObjectName("SectionTitle")
+        voice_lay.addWidget(lbl_voice)
+
+        self.chk_voice_enabled = QCheckBox("点击露露卡时播放动画原声")
+        self.chk_voice_enabled.setChecked(self.cfg.voice_enabled)
+        voice_lay.addWidget(self.chk_voice_enabled)
+
+        vol_row = QHBoxLayout()
+        vol_lbl = QLabel("音量:")
+        self.voice_volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.voice_volume_slider.setRange(0, 100)
+        self.voice_volume_slider.setValue(self.cfg.voice_volume)
+        self.voice_volume_val = QLabel(f"{self.cfg.voice_volume}%")
+        self.voice_volume_val.setFixedWidth(36)
+        self.voice_volume_slider.valueChanged.connect(
+            lambda val: self.voice_volume_val.setText(f"{val}%")
+        )
+        vol_row.addWidget(vol_lbl)
+        vol_row.addWidget(self.voice_volume_slider)
+        vol_row.addWidget(self.voice_volume_val)
+        voice_lay.addLayout(vol_row)
+
+        tool_btns = QHBoxLayout()
+        tool_btns.setSpacing(6)
+        self.btn_test_voice = QPushButton("🔊 试听")
+        self.btn_test_voice.setObjectName("SubtleBtn")
+        self.btn_test_voice.clicked.connect(self._preview_voice)
+        self.btn_open_voices = QPushButton("📂 原声目录")
+        self.btn_open_voices.setObjectName("SubtleBtn")
+        self.btn_open_voices.clicked.connect(lambda: open_voices_folder())
+        self.btn_shortcut = QPushButton("📌 桌面快捷方式")
+        self.btn_shortcut.setObjectName("SubtleBtn")
+        self.btn_shortcut.setToolTip("在桌面与开始菜单创建带露露卡图标的独立启动方式")
+        self.btn_shortcut.clicked.connect(self._create_shortcuts)
+        tool_btns.addWidget(self.btn_test_voice)
+        tool_btns.addWidget(self.btn_open_voices)
+        tool_btns.addWidget(self.btn_shortcut)
+        voice_lay.addLayout(tool_btns)
+        layout.addWidget(voice_card)
+
+        ensure_voice_dirs()
+
+        # ---- 4. 折叠高级选项（代理与清除凭据）----
+        self.btn_advanced = QPushButton("▸ 高级选项（网络代理 / 清除凭据）")
+        self.btn_advanced.setObjectName("LinkToggle")
+        self.btn_advanced.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_advanced.clicked.connect(self._toggle_advanced)
+        layout.addWidget(self.btn_advanced)
+
+        self.advanced_box = QFrame()
+        self.advanced_box.setObjectName("SectionCard")
+        adv_lay = QVBoxLayout(self.advanced_box)
+        adv_lay.setContentsMargins(10, 8, 10, 8)
+        adv_lay.setSpacing(6)
+
+        self.chk_sys_proxy = QCheckBox("自动使用系统代理")
+        self.chk_sys_proxy.setChecked(self.cfg.use_system_proxy)
+        adv_lay.addWidget(self.chk_sys_proxy)
+
+        proxy_row = QHBoxLayout()
+        proxy_row.addWidget(QLabel("自定义代理:"))
+        self.proxy_edit = QLineEdit(self.cfg.proxy_url)
+        self.proxy_edit.setPlaceholderText("留空则走系统代理，如 http://127.0.0.1:7890")
+        proxy_row.addWidget(self.proxy_edit)
+        adv_lay.addLayout(proxy_row)
+
+        self.btn_logout = QPushButton("清除已保存的账号凭据")
+        self.btn_logout.setObjectName("SubtleBtn")
+        self.btn_logout.clicked.connect(self._logout)
+        adv_lay.addWidget(self.btn_logout)
+
+        self.advanced_box.hide()
+        layout.addWidget(self.advanced_box)
+
+        # ---- 底部确认按钮 ----
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.setObjectName("SubtleBtn")
+        btn_cancel.clicked.connect(self.reject)
+        btn_save = QPushButton("保存并应用")
+        btn_save.clicked.connect(self._apply_and_close)
+        bottom.addWidget(btn_cancel)
+        bottom.addWidget(btn_save)
+        layout.addLayout(bottom)
+
+    def _toggle_advanced(self) -> None:
+        visible = not self.advanced_box.isVisible()
+        self.advanced_box.setVisible(visible)
+        self.btn_advanced.setText(
+            "▾ 高级选项（网络代理 / 清除凭据）" if visible else "▸ 高级选项（网络代理 / 清除凭据）"
+        )
+        self.adjustSize()
+
+    def _refresh_auth_label(self) -> None:
+        tok = load_saved_token()
+        if tok:
+            self.auth_status_lbl.setText("✅ 已连接 Antigravity 账号")
+            self.btn_local.setText("↻ 重新导入本机凭据")
+            self.btn_oauth.setText("🔑 切换 Google 账号")
+        else:
+            self.auth_status_lbl.setText("⚠ 尚未连接账号（导入本机或浏览器登录即可同步）")
+            self.btn_local.setText("📥 从本机导入")
+            self.btn_oauth.setText("🔑 浏览器登录")
+
+    def _start_auth(self, mode: str) -> None:
+        if self._auth_thread and self._auth_thread.is_alive():
+            return
+        self.cfg.proxy_url = self.proxy_edit.text().strip()
+        self.cfg.use_system_proxy = self.chk_sys_proxy.isChecked()
+        self.btn_oauth.setEnabled(False)
+        self.btn_local.setEnabled(False)
+        self.auth_status_lbl.setText(
+            "⏳ 请在弹出的浏览器中完成授权..." if mode == "oauth" else "⏳ 正在检测本机凭据..."
+        )
+
+        self._auth_worker = AuthWorker(mode, self.cfg)
+        self._auth_worker.success.connect(self._on_auth_ok)
+        self._auth_worker.failed.connect(self._on_auth_err)
+        self._auth_thread = threading.Thread(target=self._auth_worker.run, daemon=True)
+        self._auth_thread.start()
+
+    def _on_auth_ok(self, msg: str) -> None:
+        self.btn_oauth.setEnabled(True)
+        self.btn_local.setEnabled(True)
+        if self.cfg.quota_source == "demo":
+            self.cfg.quota_source = "auto"
+        self._refresh_auth_label()
+        QMessageBox.information(self, "登录成功", msg)
+        self.auth_completed.emit()
+
+    def _on_auth_err(self, err: str) -> None:
+        self.btn_oauth.setEnabled(True)
+        self.btn_local.setEnabled(True)
+        self._refresh_auth_label()
+        QMessageBox.warning(self, "登录未完成", err)
+
+    def _logout(self) -> None:
+        clear_saved_token()
+        self._refresh_auth_label()
+        self.auth_completed.emit()
+
+    def _create_shortcuts(self) -> None:
+        try:
+            paths = create_windows_shortcuts(desktop=True, start_menu=True)
+            if paths:
+                QMessageBox.information(
+                    self,
+                    "快捷方式已创建",
+                    "已在桌面和开始菜单创建「森亚露露卡桌宠」快捷方式，无需打开 Antigravity 即可双击启动。",
+                )
+            else:
+                QMessageBox.information(self, "提示", "当前系统不支持创建 Windows 快捷方式。")
+        except Exception as exc:
+            QMessageBox.warning(self, "创建失败", str(exc))
+
+    def _preview_voice(self) -> None:
+        preview_cfg = PetConfig(**self.cfg.__dict__)
+        preview_cfg.voice_enabled = True
+        preview_cfg.voice_volume = int(self.voice_volume_slider.value())
+        if self._preview_player is None:
+            self._preview_player = RurukaVoicePlayer(preview_cfg, self)
+        else:
+            self._preview_player.apply_config(preview_cfg)
+        clip = pick_custom_voice_clip("click", fallback_any=True)
+        if clip is not None:
+            self._preview_player.play_file(clip.path, force=True)
+        else:
+            self._preview_player.speak(STARTUP_GREETING_JA, event="startup", force=True)
+
+    def _apply_and_close(self) -> None:
+        self.cfg.render_style = str(self.style_combo.currentData() or "3d")
+        self.cfg.pet_scale = round(self.scale_slider.value() / 100.0, 2)
+        self.cfg.refresh_interval_sec = int(self.interval_combo.currentData() or 60)
+        self.cfg.always_on_top = self.chk_ontop.isChecked()
+        effects_on = self.chk_effects.isChecked()
+        self.cfg.show_magic_circle = effects_on
+        self.cfg.show_particles = effects_on
+        self.cfg.lock_position = self.chk_lock_pos.isChecked()
+        self.cfg.voice_enabled = self.chk_voice_enabled.isChecked()
+        self.cfg.voice_idle_enabled = False
+        self.cfg.voice_volume = int(self.voice_volume_slider.value())
+        self.cfg.use_system_proxy = self.chk_sys_proxy.isChecked()
+        self.cfg.proxy_url = self.proxy_edit.text().strip()
+
+        want_autostart = self.chk_autostart.isChecked()
+        if want_autostart != self._initial_autostart:
+            try:
+                set_windows_autostart(want_autostart)
+                self._initial_autostart = want_autostart
+            except Exception as exc:
+                _log(f"set_windows_autostart failed: {exc!r}")
+
+        save_config(self.cfg)
+        self.config_applied.emit()
+        self.accept()
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802
+        if self._preview_player is not None:
+            self._preview_player.stop()
+        super().closeEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# 主桌宠窗口
+# ---------------------------------------------------------------------------
+
+
+class RurukaPetWindow(QWidget):
+    """森亚露露卡桌宠主窗口：气泡 + 立绘 + 常驻模型额度看板 + 托盘。"""
+
+    def __init__(self, cfg: PetConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.sprite_paths = ensure_sprites(self.cfg.render_style)
+        self._quota_thread: threading.Thread | None = None
+        self._quota_worker: QuotaWorker | None = None
+        self._settings_dlg: SettingsDialog | None = None
+        self._low_quota_warned_model: str = ""
+        self._consecutive_failures: int = 0
+        self.voice = RurukaVoicePlayer(self.cfg, self)
+
+        self._apply_window_flags()
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 8, 10, 10)
+        root.setSpacing(6)
+        root.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
+
+        # 1. 头部台词气泡（紧凑贴合文字大小）
+        self.bubble = QLabel()
+        self.bubble.setWordWrap(True)
+        self.bubble.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.bubble.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.bubble.setStyleSheet(
+            """
+            QLabel {
+                background-color: rgba(24, 15, 44, 240);
+                color: #f6efff;
+                border: 1.5px solid #d4a64a;
+                border-radius: 10px;
+                padding: 5px 10px;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            """
+        )
+        self.bubble.hide()
+        root.addWidget(self.bubble, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        # 2. 露露卡立绘交互画布
+        self.canvas = RurukaCanvas(self.sprite_paths, self.cfg, self)
+        self.canvas.clicked.connect(self._on_pet_clicked)
+        self.canvas.double_clicked.connect(self._on_feed_icecream)
+        self.canvas.drag_started.connect(self._on_drag_started)
+        self.canvas.drag_moved.connect(self._on_drag_moved)
+        self.canvas.drag_ended.connect(self._on_drag_ended)
+        self.canvas.context_requested.connect(self._show_context_menu)
+        root.addWidget(self.canvas, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        # 3. 常态化模型额度看板（含模型选择框与极简收起）
+        self.dock = QuotaDockWidget(self.cfg, self)
+        self.dock.model_changed.connect(self._on_model_selected)
+        self.dock.refresh_requested.connect(lambda: self.refresh_quota(manual=True))
+        self.dock.settings_requested.connect(self.open_settings)
+        self.dock.toggle_expand_requested.connect(lambda _: (self.adjustSize(), self._clamp_to_screen()))
+        self.dock.hide_dock_requested.connect(self._toggle_quota_dock)
+        self.dock.setVisible(not self.cfg.hide_quota_dock)
+        root.addWidget(self.dock, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        # 启动时先用本地缓存预填真实额度，断网启动也能秒显不闪烁
+        if self.cfg.quota_source != "demo":
+            cached = load_quota_cache()
+            if cached is not None:
+                self.dock.update_snapshot(cached)
+
+        # 气泡自动隐藏定时器
+        self._bubble_timer = QTimer(self)
+        self._bubble_timer.setSingleShot(True)
+        self._bubble_timer.timeout.connect(self._hide_bubble)
+
+        # 心情恢复定时器
+        self._mood_timer = QTimer(self)
+        self._mood_timer.setSingleShot(True)
+        self._mood_timer.timeout.connect(self._sync_mood_with_quota)
+
+        # 额度定时轮询（离线时自动指数退避，恢复联网后复位）
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self.refresh_quota)
+        self._poll_timer.start(max(15, self.cfg.refresh_interval_sec) * 1000)
+
+        # 每分钟在本地刷新重置倒计时（零网络开销）
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.timeout.connect(self._on_countdown_tick)
+        self._countdown_timer.start(60_000)
+
+        # 可选 Antigravity UDP 生命周期联动监听
+        self._udp_server = UdpEventServer(self.cfg.udp_port)
+        self._udp_server.event_received.connect(self._on_udp_event)
+        if self.cfg.enable_udp_listener:
+            self._udp_server.start()
+
+        self._setup_tray()
+        self._restore_position()
+
+        # 启动后立即拉取一次额度并问候（仅显示气泡，不自动发声）
+        QTimer.singleShot(300, self.refresh_quota)
+        QTimer.singleShot(
+            800,
+            lambda: self.say(
+                STARTUP_GREETING_CN,
+                "idle",
+                5500,
+                ja_text=STARTUP_GREETING_JA,
+                voice_event="startup",
+                speak=False,
+            ),
+        )
+
+    def _apply_window_flags(self) -> None:
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        if self.cfg.always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+
+    def _restore_position(self) -> None:
+        screen = QApplication.primaryScreen()
+        if not screen:
+            return
+        avail = screen.availableGeometry()
+        self.adjustSize()
+        if self.cfg.window_x is not None and self.cfg.window_y is not None:
+            x = max(avail.left(), min(self.cfg.window_x, avail.right() - self.width()))
+            y = max(avail.top(), min(self.cfg.window_y, avail.bottom() - self.height() - 8))
+            self.move(x, y)
+        else:
+            x = avail.right() - self.width() - 28
+            y = avail.bottom() - self.height() - 28
+            self.move(x, y)
+
+    def _clamp_to_screen(self) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        if not screen:
+            return
+        avail = screen.availableGeometry()
+        x = max(avail.left(), min(self.x(), avail.right() - self.width()))
+        y = max(avail.top(), min(self.y(), avail.bottom() - self.height() - 8))
+        if x != self.x() or y != self.y():
+            self.move(x, y)
+
+    def _setup_tray(self) -> None:
+        icon_path = ensure_app_icon() or self.sprite_paths.get("idle") or self.sprite_paths.get("card")
+        icon = QIcon(str(icon_path)) if icon_path else QIcon()
+        self.tray = QSystemTrayIcon(icon, self)
+        self.tray.setToolTip(f"{CHARACTER_NAME} · Antigravity 额度桌宠")
+        self.tray.activated.connect(self._on_tray_activated)
+        self._rebuild_tray_menu()
+        self.tray.show()
+
+    def _rebuild_tray_menu(self) -> None:
+        old_menu = self.tray.contextMenu()
+        menu = self._build_menu()
+        self.tray.setContextMenu(menu)
+        if old_menu is not None:
+            old_menu.deleteLater()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            if self.isVisible():
+                self.raise_()
+                self.activateWindow()
+            else:
+                self.show()
+                self.raise_()
+
+    def _hide_bubble(self) -> None:
+        if not self.bubble.isVisible():
+            return
+        old_h = self.height()
+        self.bubble.hide()
+        self.adjustSize()
+        if self.isVisible():
+            self.move(self.x(), self.y() + (old_h - self.height()))
+
+    def say(
+        self,
+        text: str,
+        mood: MoodState | None = None,
+        duration_ms: int = 5000,
+        ja_text: str = "",
+        voice_event: str = "idle",
+        speak: bool = False,
+    ) -> None:
+        if mood is not None:
+            self.canvas.set_mood(mood)
+            self._mood_timer.start(duration_ms + 800)
+        old_h = self.height()
+        self.bubble.setText(text)
+        fm = QFontMetrics(self.bubble.font())
+        max_text_w = 216
+        rect = fm.boundingRect(
+            QRect(0, 0, max_text_w, 160),
+            Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter,
+            text,
+        )
+        w = min(244, max(96, rect.width() + 26))
+        h = min(110, max(28, rect.height() + 14))
+        self.bubble.setFixedSize(w, h)
+        self.bubble.show()
+        self.adjustSize()
+        if self.isVisible():
+            self.move(self.x(), self.y() + (old_h - self.height()))
+        self._bubble_timer.start(duration_ms)
+        if speak:
+            self.voice.speak(ja_text, event=voice_event)
+
+    def _current_pct(self) -> float | None:
+        m = self.dock.current_model()
+        return m.remaining_pct if m else None
+
+    def _sync_mood_with_quota(self) -> None:
+        pct = self._current_pct()
+        if pct is not None and pct <= 20:
+            self.canvas.set_mood("alert")
+        else:
+            self.canvas.set_mood("idle")
+
+    # ---------------- 互动响应 ----------------
+
+    def _interact_with_voice(self, event: str, duration_ms: int = 4800) -> None:
+        """点击互动：若命中本地动画原声切片，则精准同步播放对应音频与匹配字幕。"""
+        pct = self._current_pct()
+        target_event = event
+        if event == "click" and pct is not None and pct <= 20:
+            target_event = "alert"
+
+        valid_moods: set[str] = {"idle", "icecream", "thinking", "alert"}
+        if self.cfg.voice_enabled and (self.cfg.voice_engine or "custom").lower() in ("custom", "auto"):
+            clip = pick_custom_voice_clip(target_event)
+            if clip is not None:
+                fallback = pick_quote(event, pct)
+                cn_text = clip.cn_text or fallback.text
+                ja_text = clip.ja_text or fallback.ja_text
+                if event == "icecream":
+                    mood: MoodState = "icecream"
+                elif target_event == "alert":
+                    mood = "alert"
+                elif clip.mood in valid_moods:
+                    mood = clip.mood  # type: ignore[assignment]
+                else:
+                    mood = fallback.mood
+                self.say(cn_text, mood, duration_ms, ja_text=ja_text, voice_event=target_event, speak=False)
+                self.voice.play_file(clip.path)
+                return
+
+        q = pick_quote(event, pct)
+        self.say(q.text, q.mood, duration_ms, ja_text=q.ja_text, voice_event=q.event, speak=True)
+
+    def _on_pet_clicked(self) -> None:
+        self._interact_with_voice("click", duration_ms=4800)
+
+    def _on_feed_icecream(self) -> None:
+        self._interact_with_voice("icecream", duration_ms=5500)
+
+    def _on_drag_started(self) -> None:
+        q = pick_quote("drag_start", self._current_pct())
+        self.say(q.text, q.mood, 2500, ja_text=q.ja_text, voice_event=q.event, speak=False)
+
+    def _on_drag_moved(self, delta: QPoint) -> None:
+        self.move(self.pos() + delta)
+
+    def _on_drag_ended(self) -> None:
+        self.cfg.window_x = self.x()
+        self.cfg.window_y = self.y()
+        save_config(self.cfg)
+        q = pick_quote("drag_end", self._current_pct())
+        self.say(q.text, q.mood, 3200, ja_text=q.ja_text, voice_event=q.event, speak=False)
+
+    def _on_model_selected(self, model_id: str) -> None:
+        m = self.dock.current_model()
+        if not m:
+            return
+        if m.remaining_pct <= 0:
+            self.say(
+                f"「{m.display_name}」魔力已耗尽（0%），预计 {m.reset_countdown} 后重置。",
+                "alert",
+                5000,
+                speak=False,
+            )
+        elif m.remaining_pct <= 20:
+            self.say(
+                f"注意，「{m.display_name}」仅剩 {m.remaining_pct:.0f}% 额度了。",
+                "alert",
+                4500,
+                speak=False,
+            )
+        else:
+            self.say(
+                f"已切换盯防模型：{m.display_name}（剩余 {m.remaining_pct:.0f}%）",
+                "idle",
+                3500,
+                speak=False,
+            )
+
+    def _on_udp_event(self, ev: str, msg: str) -> None:
+        if ev in ("thinking", "planning"):
+            q = pick_quote("thinking")
+            self.say(msg or q.text, "thinking", 5000, speak=False)
+        elif ev in ("coding", "review"):
+            self.say(
+                msg or "正在检索代码线索，别打扰我。",
+                "thinking",
+                4500,
+                speak=False,
+            )
+        elif ev in ("celebrate", "done", "stop"):
+            q = pick_quote("celebrate")
+            self.say(msg or q.text, "icecream", 5500, speak=False)
+        elif ev == "idle":
+            self._sync_mood_with_quota()
+
+    # ---------------- 额度轮询 ----------------
+
+    def _on_countdown_tick(self) -> None:
+        if self.isVisible() and self.dock.isVisible():
+            self.dock.refresh_countdowns()
+
+    def refresh_quota(self, manual: bool = False) -> None:
+        if manual:
+            self._consecutive_failures = 0
+            self._poll_timer.setInterval(max(15, self.cfg.refresh_interval_sec) * 1000)
+        if self._quota_thread and self._quota_thread.is_alive():
+            return
+        self.dock.set_loading()
+        self._quota_worker = QuotaWorker(self.cfg)
+        self._quota_worker.finished.connect(self._on_quota_fetched)
+        self._quota_thread = threading.Thread(target=self._quota_worker.run, daemon=True)
+        self._quota_thread.start()
+
+    def _on_quota_fetched(self, snapshot: QuotaSnapshot) -> None:
+        self.dock.update_snapshot(snapshot)
+        self.adjustSize()
+        self._clamp_to_screen()
+        self._rebuild_tray_menu()
+        self._sync_mood_with_quota()
+
+        base_sec = max(15, self.cfg.refresh_interval_sec)
+        if snapshot.is_offline:
+            self._consecutive_failures += 1
+            backoff_sec = min(300, base_sec * (2 ** min(self._consecutive_failures, 3)))
+            self._poll_timer.setInterval(backoff_sec * 1000)
+            return
+
+        self._consecutive_failures = 0
+        self._poll_timer.setInterval(base_sec * 1000)
+
+        m = self.dock.current_model()
+        if m and m.remaining_pct <= 20 and self._low_quota_warned_model != m.model_id:
+            self._low_quota_warned_model = m.model_id
+            q = pick_quote("idle", m.remaining_pct)
+            self.say(f"{m.display_name}: {q.text}", "alert", 6000, speak=False)
+
+    # ---------------- 菜单与设置 ----------------
+
+    def _build_menu(self) -> QMenu:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #191030;
+                color: #f5ebff;
+                border: 1px solid #c99d4a;
+                padding: 4px;
+            }
+            QMenu::item { padding: 6px 18px; border-radius: 4px; }
+            QMenu::item:selected { background-color: #6d28d9; color: #fffbeb; }
+            """
+        )
+
+        act_refresh = QAction("↻ 立即刷新额度", menu)
+        act_refresh.triggered.connect(lambda: self.refresh_quota(manual=True))
+        menu.addAction(act_refresh)
+
+        act_ice = QAction("🍦 投喂冰淇淋", menu)
+        act_ice.triggered.connect(self._on_feed_icecream)
+        menu.addAction(act_ice)
+
+        if self.dock.snapshot and self.dock.snapshot.models:
+            model_menu = menu.addMenu("🎯 快速切换模型")
+            for m in self.dock.snapshot.models:
+                mark = "✓ " if m.model_id == self.cfg.selected_model_id else "   "
+                act = QAction(f"{mark}{m.display_name} ({m.remaining_pct:.0f}%)", model_menu)
+                act.triggered.connect(lambda _chk=False, mid=m.model_id: self.dock.select_model(mid))
+                model_menu.addAction(act)
+
+        act_dock = QAction(
+            "📊 显示额度面板" if self.cfg.hide_quota_dock else "📊 隐藏额度面板",
+            menu,
+        )
+        act_dock.triggered.connect(self._toggle_quota_dock)
+        menu.addAction(act_dock)
+
+        act_style = QAction(
+            "🎨 切换为 2D 萌系画风" if self.cfg.render_style != "2d" else "🧊 切换为 3D 立体模型",
+            menu,
+        )
+        act_style.triggered.connect(self._toggle_render_style)
+        menu.addAction(act_style)
+
+        act_lock = QAction(
+            "🔓 解锁桌宠位置" if self.cfg.lock_position else "🔒 锁定桌宠位置",
+            menu,
+        )
+        act_lock.triggered.connect(self._toggle_lock_position)
+        menu.addAction(act_lock)
+
+        act_ontop = QAction(
+            "📌 取消始终置顶" if self.cfg.always_on_top else "📌 开启始终置顶",
+            menu,
+        )
+        act_ontop.triggered.connect(self._toggle_always_on_top)
+        menu.addAction(act_ontop)
+
+        act_voice = QAction(
+            "🔇 静音日语语音" if self.cfg.voice_enabled else "🔊 开启日语语音",
+            menu,
+        )
+        act_voice.triggered.connect(self._toggle_voice)
+        menu.addAction(act_voice)
+
+        menu.addSeparator()
+
+        act_settings = QAction("⚙ 桌宠设置...", menu)
+        act_settings.triggered.connect(self.open_settings)
+        menu.addAction(act_settings)
+
+        act_toggle_vis = QAction("👁 隐藏到托盘" if self.isVisible() else "👁 显示桌宠", menu)
+        act_toggle_vis.triggered.connect(self._toggle_visible)
+        menu.addAction(act_toggle_vis)
+
+        act_quit = QAction("❌ 退出桌宠", menu)
+        act_quit.triggered.connect(self._quit_pet)
+        menu.addAction(act_quit)
+        return menu
+
+    def _toggle_quota_dock(self) -> None:
+        self.cfg.hide_quota_dock = not self.cfg.hide_quota_dock
+        save_config(self.cfg)
+        self.dock.setVisible(not self.cfg.hide_quota_dock)
+        self.adjustSize()
+        self._clamp_to_screen()
+        self._rebuild_tray_menu()
+
+    def _toggle_lock_position(self) -> None:
+        self.cfg.lock_position = not self.cfg.lock_position
+        save_config(self.cfg)
+        self._rebuild_tray_menu()
+        self.say(
+            "位置已锁定，不会再被误拖啦。" if self.cfg.lock_position else "已解锁位置，可以自由拖动我了。",
+            "idle",
+            2800,
+            speak=False,
+        )
+
+    def _quit_pet(self) -> None:
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            (CONFIG_DIR / ".user_closed").write_text(str(time.time()), encoding="utf-8")
+        except Exception:
+            pass
+        QApplication.quit()
+
+    def _show_context_menu(self, global_pos: QPoint) -> None:
+        menu = self._build_menu()
+        menu.exec(global_pos)
+
+    def _toggle_render_style(self) -> None:
+        self.cfg.render_style = "2d" if self.cfg.render_style != "2d" else "3d"
+        self.cfg.card_mode = False
+        save_config(self.cfg)
+        self.sprite_paths = ensure_sprites(self.cfg.render_style)
+        self.canvas.update_sprites(self.sprite_paths)
+        self.canvas._update_timer_interval()
+        self._rebuild_tray_menu()
+        label = "2D 萌系画风" if self.cfg.render_style == "2d" else "3D 立体模型"
+        self.say(f"已切换为 {label}。", "idle", 3000)
+
+    def _toggle_card_mode(self) -> None:
+        self.cfg.card_mode = not self.cfg.card_mode
+        save_config(self.cfg)
+        self.canvas.update()
+        self._rebuild_tray_menu()
+
+    def _toggle_always_on_top(self) -> None:
+        self.cfg.always_on_top = not self.cfg.always_on_top
+        save_config(self.cfg)
+        self._apply_window_flags()
+        self.show()
+
+    def _toggle_voice(self) -> None:
+        self.cfg.voice_enabled = not self.cfg.voice_enabled
+        save_config(self.cfg)
+        self.voice.apply_config(self.cfg)
+        if not self.cfg.voice_enabled:
+            self.voice.stop()
+        self._rebuild_tray_menu()
+        if self.cfg.voice_enabled:
+            self._interact_with_voice("click", duration_ms=3200)
+        else:
+            self.say("日语语音已静音。", "idle", 2500, speak=False)
+
+    def _toggle_visible(self) -> None:
+        if self.isVisible():
+            self.hide()
+        else:
+            self.show()
+            self.raise_()
+        self._rebuild_tray_menu()
+
+    def open_settings(self) -> None:
+        QTimer.singleShot(0, self._open_settings_impl)
+
+    def _open_settings_impl(self) -> None:
+        try:
+            _log("open_settings triggered")
+            if self._settings_dlg is None:
+                dlg = SettingsDialog(self.cfg)
+                dlg.config_applied.connect(self._on_config_applied)
+                dlg.auth_completed.connect(self.refresh_quota)
+                dlg.finished.connect(self._on_settings_closed)
+                self._settings_dlg = dlg
+            else:
+                self._settings_dlg._refresh_auth_label()
+
+            dlg = self._settings_dlg
+            screen = self.screen() or QApplication.primaryScreen()
+            if screen:
+                avail = screen.availableGeometry()
+                dlg.adjustSize()
+                x = avail.center().x() - dlg.width() // 2
+                y = avail.center().y() - dlg.height() // 2
+                x = max(avail.left(), min(x, avail.right() - dlg.width()))
+                y = max(avail.top(), min(y, avail.bottom() - dlg.height()))
+                dlg.move(x, y)
+
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            winvis = None
+            if os.name == "nt":
+                try:
+                    hwnd = int(dlg.winId())
+                    user32 = ctypes.windll.user32
+                    # SW_RESTORE(9) / SW_SHOW(5) 可绕过 WshShell.Run(..., 0) 遗留的 STARTUPINFO SW_HIDE 状态
+                    user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)
+                    # HWND_TOPMOST(-1), SWP_NOMOVE(0x2) | SWP_NOSIZE(0x1) | SWP_SHOWWINDOW(0x40)
+                    user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+                    user32.SetForegroundWindow(hwnd)
+                    winvis = user32.IsWindowVisible(hwnd)
+                except Exception as win_exc:
+                    _log(f"win32 show failed: {win_exc!r}")
+            _log(f"settings dialog shown: qt_vis={dlg.isVisible()} win_vis={winvis} pos=({dlg.x()},{dlg.y()})")
+        except Exception as exc:
+            _log(f"open_settings failed: {exc!r}")
+
+    def _on_settings_closed(self) -> None:
+        if self._settings_dlg is not None:
+            if not (self._settings_dlg._auth_thread and self._settings_dlg._auth_thread.is_alive()):
+                self._settings_dlg.deleteLater()
+                self._settings_dlg = None
+
+    def _on_config_applied(self) -> None:
+        self._apply_window_flags()
+        self.show()
+        self.sprite_paths = ensure_sprites(self.cfg.render_style)
+        self.canvas.update_sprites(self.sprite_paths)
+        self.canvas.set_scale(self.cfg.pet_scale)
+        self.canvas._update_timer_interval()
+        self.voice.apply_config(self.cfg)
+        self._consecutive_failures = 0
+        self._poll_timer.setInterval(max(15, self.cfg.refresh_interval_sec) * 1000)
+        self.adjustSize()
+        self._rebuild_tray_menu()
+        self.refresh_quota(manual=True)
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802
+        if self._settings_dlg is not None:
+            self._settings_dlg.close()
+        self.voice.stop()
+        self._udp_server.stop()
+        self.tray.hide()
+        super().closeEvent(event)

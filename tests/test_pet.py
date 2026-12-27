@@ -1,0 +1,475 @@
+"""森亚露露卡 Antigravity 桌宠核心功能与 UI 冒烟测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PIL import Image
+from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtWidgets import QApplication, QTabWidget
+
+from ruruka_pet.autostart import (
+    create_windows_shortcuts,
+    ensure_app_icon,
+    is_windows_autostart_enabled,
+    set_windows_autostart,
+)
+from ruruka_pet.character import pick_quote
+from ruruka_pet.config import PetConfig
+from ruruka_pet.quota_api import (
+    _find_protobuf_field,
+    build_demo_snapshot,
+    fetch_quota_snapshot,
+    format_countdown,
+    infer_pool,
+    load_quota_cache,
+    parse_quota_summary_groups,
+    save_quota_cache,
+    summarize_network_error,
+)
+from ruruka_pet.sprite_processor import ensure_sprites
+from ruruka_pet.ui_pet import RurukaPetWindow, SettingsDialog
+from ruruka_pet.voice import (
+    VoiceClipSelection,
+    find_custom_voice_file,
+    lookup_voice_subtitle,
+    pick_custom_voice_clip,
+    resolve_voice_audio,
+)
+
+
+class PetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = QApplication.instance() or QApplication(sys.argv)
+
+    def test_sprites_transparent_rgba(self) -> None:
+        for style in ("3d", "2d"):
+            sprites = ensure_sprites(style)
+            for key in ("idle", "icecream", "thinking", "alert"):
+                self.assertIn(key, sprites)
+                path = Path(sprites[key])
+                self.assertTrue(path.exists())
+                with Image.open(path) as img:
+                    self.assertEqual(img.mode, "RGBA")
+                    for pt in ((0, 0), (img.width - 1, 0), (0, img.height - 1), (img.width - 1, img.height - 1)):
+                        self.assertEqual(img.getpixel(pt)[3], 0)
+            if "card" in sprites:
+                self.assertTrue(Path(sprites["card"]).exists())
+
+    def test_quota_helpers(self) -> None:
+        self.assertEqual(infer_pool("claude-sonnet-4-5", "Claude Sonnet"), "Claude")
+        self.assertEqual(infer_pool("gemini-3.5-flash", "Gemini Flash"), "Gemini Flash")
+        self.assertEqual(infer_pool("gemini-3.5-pro", "Gemini Pro"), "Gemini Pro")
+        self.assertEqual(infer_pool("gpt-oss-120b", "GPT-OSS"), "GPT")
+        self.assertEqual(format_countdown("invalid"), "未知")
+        snap = build_demo_snapshot()
+        self.assertTrue(snap.is_demo)
+        self.assertEqual(len(snap.models), 3)
+        self.assertEqual(snap.models[0].display_name, "Gemini 模型")
+        self.assertEqual(snap.models[1].display_name, "Claude 和 GPT 模型")
+        self.assertGreaterEqual(len(snap.models[0].buckets), 2)
+
+        parsed = parse_quota_summary_groups(
+            {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1.0},
+                            {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.96},
+                        ],
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.58},
+                            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+                        ],
+                    },
+                ]
+            }
+        )
+        self.assertEqual([g.display_name for g in parsed], ["Gemini 模型", "Claude 和 GPT 模型"])
+        self.assertEqual([b.label for b in parsed[0].buckets], ["周限额", "5 小时限额"])
+        self.assertEqual(parsed[1].remaining_pct, 58.0)
+
+    def test_protobuf_field_parser(self) -> None:
+        inner = bytes([(3 << 3) | 2, len(b"1//test-refresh")]) + b"1//test-refresh"
+        outer = bytes([(6 << 3) | 2, len(inner)]) + inner
+        f6 = _find_protobuf_field(outer, 6)
+        self.assertEqual(f6, inner)
+        f3 = _find_protobuf_field(f6, 3)
+        self.assertEqual(f3, b"1//test-refresh")
+
+    def test_character_quotes(self) -> None:
+        self.assertEqual(pick_quote("icecream").mood, "icecream")
+        self.assertEqual(pick_quote("click", remaining_pct=10).mood, "alert")
+        self.assertEqual(pick_quote("click", remaining_pct=85).mood, "idle")
+        for ev in ("click", "icecream", "thinking", "celebrate", "drag_start", "drag_end", "idle"):
+            q = pick_quote(ev)
+            self.assertTrue(q.text.strip())
+            self.assertTrue(q.ja_text.strip())
+
+    def test_offline_cache_and_graceful_degradation(self) -> None:
+        short, _ = summarize_network_error(
+            "HTTPSConnectionPool(host='daily-cloudcode-pa.googleapis.com', port=443): "
+            "Max retries exceeded (Caused by ProxyError('Unable to connect to proxy'))"
+        )
+        self.assertEqual(short, "代理未连接")
+        short2, _ = summarize_network_error("Failed to establish a new connection: [Errno 11001] getaddrinfo failed")
+        self.assertEqual(short2, "未联网")
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = Path(td) / "quota_cache.json"
+            future_iso = (datetime.now(timezone.utc) + timedelta(hours=3, minutes=20)).isoformat()
+            real_snap = build_demo_snapshot()
+            real_snap.is_demo = False
+            real_snap.plan_tier = "G1-PRO-TIER"
+            real_snap.models[0].remaining_pct = 77.0
+            real_snap.models[0].buckets[0].remaining_pct = 77.0
+            real_snap.models[0].buckets[0].reset_time_iso = future_iso
+            save_quota_cache(real_snap, cache_file)
+
+            loaded = load_quota_cache(cache_file)
+            self.assertIsNotNone(loaded)
+            self.assertFalse(loaded.is_demo)
+            self.assertTrue(loaded.is_cached)
+            self.assertTrue(loaded.is_offline)
+            self.assertEqual(loaded.models[0].remaining_pct, 77.0)
+            self.assertIn("小时", loaded.models[0].buckets[0].reset_countdown)
+
+            cfg = PetConfig(quota_source="auto", enable_udp_listener=False, voice_enabled=False)
+            fake_tok = {"access_token": "tok", "refresh_token": "ref", "expires_at": 9999999999.0}
+            with (
+                patch("ruruka_pet.quota_api.load_saved_token", return_value=fake_tok),
+                patch("ruruka_pet.quota_api.requests.post", side_effect=ConnectionError("ConnectionError: getaddrinfo failed")),
+            ):
+                offline_snap = fetch_quota_snapshot(cfg, cache_file=cache_file)
+            self.assertFalse(offline_snap.is_demo)
+            self.assertTrue(offline_snap.is_offline)
+            self.assertTrue(offline_snap.is_cached)
+            self.assertEqual(offline_snap.error_message, "未联网")
+            self.assertEqual(offline_snap.models[0].remaining_pct, 77.0)
+
+            # 无缓存断网时也不应把长英文堆栈暴露给 UI
+            empty_cache = Path(td) / "missing_cache.json"
+            with (
+                patch("ruruka_pet.quota_api.load_saved_token", return_value=fake_tok),
+                patch("ruruka_pet.quota_api.requests.post", side_effect=ConnectionError("HTTPSConnectionPool raw stack trace")),
+            ):
+                no_cache_snap = fetch_quota_snapshot(cfg, cache_file=empty_cache)
+            self.assertTrue(no_cache_snap.is_offline)
+            self.assertNotIn("HTTPSConnectionPool", no_cache_snap.error_message)
+            self.assertIn("联网后自动同步", no_cache_snap.error_message)
+
+            # 验证 UI 底栏单行显示与指数退避
+            with patch("ruruka_pet.ui_pet.save_config"):
+                win = RurukaPetWindow(cfg)
+                self.assertFalse(win.dock.status_lbl.wordWrap())
+                win._on_quota_fetched(offline_snap)
+                self.assertEqual(win.dock.tier_pill.text(), "离线")
+                self.assertIn("上次同步", win.dock.status_lbl.text())
+                self.assertNotIn("HTTPSConnectionPool", win.dock.status_lbl.text())
+                self.assertGreater(win._poll_timer.interval(), cfg.refresh_interval_sec * 1000)
+
+                real_snap.is_offline = False
+                real_snap.is_cached = False
+                win._on_quota_fetched(real_snap)
+                self.assertEqual(win._consecutive_failures, 0)
+                self.assertEqual(win._poll_timer.interval(), cfg.refresh_interval_sec * 1000)
+                win.close()
+
+    def test_window_and_model_selector(self) -> None:
+        cfg = PetConfig(quota_source="demo", enable_udp_listener=False, voice_enabled=False)
+        with patch("ruruka_pet.ui_pet.save_config"):
+            win = RurukaPetWindow(cfg)
+            snap = build_demo_snapshot()
+            snap.is_demo = False
+            snap.account_email = "private-user@example.com"
+            win._on_quota_fetched(snap)
+
+            self.assertNotIn("private-user@example.com", win.dock.status_lbl.text())
+            self.assertFalse(hasattr(win.dock, "title_lbl"))
+
+            win.say("着陆完成。这片区域视野还不错。", "idle", 3000)
+            self.assertLessEqual(win.bubble.height(), 60)
+
+            self.assertEqual(win.dock.model_combo.count(), len(snap.models))
+            self.assertEqual(win.dock.all_layout.count(), 3)
+
+            snap.models[1].remaining_pct = 15.0
+            snap.models[1].buckets[0].remaining_pct = 15.0
+            win._on_quota_fetched(snap)
+            win.dock.select_model("group:claude-and-gpt-models")
+            current = win.dock.current_model()
+            self.assertIsNotNone(current)
+            self.assertEqual(current.model_id, "group:claude-and-gpt-models")
+            self.assertEqual(win.canvas.mood, "alert")
+
+            win.dock._on_toggle_expand()
+            self.assertEqual(win.dock.all_layout.count(), 1)
+            win.dock._on_toggle_expand()
+            self.assertEqual(win.dock.all_layout.count(), 3)
+
+            # 一键收起/显示整个额度面板
+            self.assertFalse(win.cfg.hide_quota_dock)
+            win._toggle_quota_dock()
+            self.assertTrue(win.cfg.hide_quota_dock)
+            self.assertTrue(win.dock.isHidden())
+            win._toggle_quota_dock()
+            self.assertFalse(win.cfg.hide_quota_dock)
+            self.assertFalse(win.dock.isHidden())
+
+            # 2D / 3D 切换
+            self.assertEqual(win.cfg.render_style, "3d")
+            win._toggle_render_style()
+            self.assertEqual(win.cfg.render_style, "2d")
+            self.assertIn("2d", str(win.sprite_paths["idle"]))
+            win._toggle_render_style()
+            self.assertEqual(win.cfg.render_style, "3d")
+            self.assertIn("3d", str(win.sprite_paths["idle"]))
+
+            # 非模态打开精简设置弹窗
+            win.open_settings()
+            self._app.processEvents()
+            self.assertIsNotNone(win._settings_dlg)
+            self.assertTrue(win._settings_dlg.isVisible())
+            win._settings_dlg.close()
+            win.close()
+
+    def test_slim_settings_dialog(self) -> None:
+        cfg = PetConfig(
+            render_style="2d",
+            pet_scale=1.1,
+            refresh_interval_sec=180,
+            always_on_top=False,
+            lock_position=True,
+            voice_enabled=True,
+            voice_volume=45,
+        )
+        with patch("ruruka_pet.ui_pet.is_windows_autostart_enabled", return_value=False):
+            dlg = SettingsDialog(cfg)
+
+        # 单页极简设计：没有 TabWidget，且移除了多余的 AI TTS / UDP / 数据源控件
+        self.assertEqual(dlg.findChildren(QTabWidget), [])
+        self.assertFalse(hasattr(dlg, "voice_engine_combo"))
+        self.assertFalse(hasattr(dlg, "voice_speaker_combo"))
+        self.assertFalse(hasattr(dlg, "udp_spin"))
+        self.assertFalse(hasattr(dlg, "source_combo"))
+
+        # 高级选项默认收起，点击可展开
+        self.assertTrue(dlg.advanced_box.isHidden())
+        dlg._toggle_advanced()
+        self.assertFalse(dlg.advanced_box.isHidden())
+
+        self.assertEqual(dlg.style_combo.currentData(), "2d")
+        self.assertEqual(dlg.scale_slider.value(), 110)
+        self.assertEqual(dlg.interval_combo.currentData(), 180)
+        self.assertTrue(dlg.chk_lock_pos.isChecked())
+        self.assertEqual(dlg.voice_volume_slider.value(), 45)
+
+        with (
+            patch("ruruka_pet.ui_pet.save_config"),
+            patch("ruruka_pet.ui_pet.set_windows_autostart") as m_auto,
+        ):
+            dlg.scale_slider.setValue(90)
+            dlg.interval_combo.setCurrentIndex(dlg.interval_combo.findData(300))
+            dlg.chk_effects.setChecked(False)
+            dlg.chk_autostart.setChecked(True)
+            dlg.voice_volume_slider.setValue(30)
+            dlg._apply_and_close()
+            m_auto.assert_called_once_with(True)
+
+        self.assertEqual(cfg.pet_scale, 0.9)
+        self.assertEqual(cfg.refresh_interval_sec, 300)
+        self.assertFalse(cfg.show_magic_circle)
+        self.assertFalse(cfg.show_particles)
+        self.assertEqual(cfg.voice_volume, 30)
+        dlg.close()
+
+    def test_lock_position_and_canvas_power_saving(self) -> None:
+        cfg = PetConfig(
+            quota_source="demo",
+            enable_udp_listener=False,
+            voice_enabled=False,
+            render_style="2d",
+            lock_position=True,
+        )
+        with patch("ruruka_pet.ui_pet.save_config"):
+            win = RurukaPetWindow(cfg)
+            win.show()
+            self._app.processEvents()
+            self.assertTrue(win.canvas._anim_timer.isActive())
+
+            # 2D 模式下绘制后应写入缩放缓存
+            win.canvas.repaint()
+            self.assertGreater(len(win.canvas._scaled_cache), 0)
+
+            # 锁定位置时拖拽不移动窗口
+            drag_moves: list[QPoint] = []
+            win.canvas.drag_moved.connect(drag_moves.append)
+            press = QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                QPointF(50, 50),
+                QPointF(100, 100),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            move = QMouseEvent(
+                QMouseEvent.Type.MouseMove,
+                QPointF(80, 80),
+                QPointF(130, 130),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            win.canvas.mousePressEvent(press)
+            win.canvas.mouseMoveEvent(move)
+            self.assertEqual(drag_moves, [])
+
+            # 隐藏窗口时应暂停动画定时器以省电
+            win.hide()
+            self._app.processEvents()
+            self.assertFalse(win.canvas._anim_timer.isActive())
+            win.close()
+
+    def test_single_instance_lock(self) -> None:
+        from ruruka_pet.__main__ import _acquire_single_instance_lock, _release_single_instance_lock, is_pet_running
+
+        test_mutex = f"Local\\RurukaPetTestLock_{os.getpid()}_{id(self)}"
+        self.assertFalse(is_pet_running(test_mutex))
+        h1 = _acquire_single_instance_lock(test_mutex)
+        self.assertIsNotNone(h1)
+        try:
+            if os.name == "nt":
+                self.assertTrue(is_pet_running(test_mutex))
+                self.assertIsNone(_acquire_single_instance_lock(test_mutex))
+        finally:
+            _release_single_instance_lock(h1)
+        self.assertFalse(is_pet_running(test_mutex))
+
+    def test_autostart_icon_and_shortcuts(self) -> None:
+        icon = ensure_app_icon()
+        self.assertIsNotNone(icon)
+        self.assertTrue(icon.exists())
+
+        if os.name == "nt":
+            test_name = f"RurukaPetTestRun_{os.getpid()}"
+            try:
+                self.assertFalse(is_windows_autostart_enabled(test_name))
+                self.assertTrue(set_windows_autostart(True, test_name))
+                self.assertTrue(is_windows_autostart_enabled(test_name))
+                self.assertFalse(set_windows_autostart(False, test_name))
+            finally:
+                set_windows_autostart(False, test_name)
+
+            with tempfile.TemporaryDirectory() as td:
+                d_dir = Path(td) / "Desktop"
+                s_dir = Path(td) / "StartMenu"
+                created = create_windows_shortcuts(
+                    desktop=True,
+                    start_menu=True,
+                    desktop_dir=d_dir,
+                    start_menu_dir=s_dir,
+                )
+                self.assertEqual(len(created), 2)
+                for lnk in created:
+                    self.assertTrue(lnk.exists())
+
+    def test_voice_subtitle_exact_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vdir = Path(td)
+            (vdir / "click").mkdir()
+            clip_file = vdir / "click" / "02_watashi_no_kotae.mp3"
+            clip_file.write_bytes(b"ID3test")
+            custom_file = vdir / "click" / "99_custom_line.mp3"
+            custom_file.write_bytes(b"ID3custom")
+            (vdir / "manifest.json").write_text(
+                json.dumps({"custom_line": {"cn": "自定义测试台词", "ja": "テスト", "mood": "icecream"}}),
+                encoding="utf-8",
+            )
+
+            sub1 = lookup_voice_subtitle(clip_file, vdir)
+            self.assertIsNotNone(sub1)
+            self.assertEqual(sub1["cn"], "我的答案，现在展示给你看！")
+
+            sub2 = lookup_voice_subtitle(custom_file, vdir)
+            self.assertIsNotNone(sub2)
+            self.assertEqual(sub2["cn"], "自定义测试台词")
+
+            found = find_custom_voice_file("click", vdir)
+            self.assertIsNotNone(found)
+            self.assertIsNone(find_custom_voice_file("icecream", vdir))
+
+            fake_win = Path(td) / "win_fallback.wav"
+            fake_win.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+            cfg = PetConfig(voice_enabled=True, voice_engine="auto", voice_speaker="ja-JP-NanamiNeural")
+            with (
+                patch("ruruka_pet.voice.find_custom_voice_file", return_value=None),
+                patch("ruruka_pet.voice.synthesize_edge_tts", return_value=None),
+                patch("ruruka_pet.voice.synthesize_windows_tts", return_value=fake_win) as m_win,
+            ):
+                resolved = resolve_voice_audio(cfg, "なるほどね。", "click")
+                self.assertEqual(resolved, fake_win)
+                m_win.assert_called_once()
+
+            # 验证点击桌宠时字幕与播放的文件严格一致
+            cfg_click = PetConfig(quota_source="demo", enable_udp_listener=False, voice_enabled=True, voice_engine="custom")
+            sel = VoiceClipSelection(
+                path=clip_file,
+                cn_text="我的答案，现在展示给你看！",
+                ja_text="私の答え、示します！",
+                mood="thinking",
+            )
+            with (
+                patch("ruruka_pet.ui_pet.save_config"),
+                patch("ruruka_pet.ui_pet.pick_custom_voice_clip", return_value=sel),
+            ):
+                win = RurukaPetWindow(cfg_click)
+                with patch.object(win.voice, "play_file") as m_play:
+                    win._on_pet_clicked()
+                    m_play.assert_called_once_with(clip_file)
+                    self.assertEqual(win.bubble.text(), "我的答案，现在展示给你看！")
+                    self.assertEqual(win.canvas.mood, "thinking")
+                win.close()
+
+    def test_click_only_voice_no_auto_idle(self) -> None:
+        cfg = PetConfig(quota_source="demo", enable_udp_listener=False, voice_enabled=True, voice_engine="custom")
+        with patch("ruruka_pet.ui_pet.save_config"):
+            win = RurukaPetWindow(cfg)
+            self.assertFalse(hasattr(win, "_idle_quote_timer"))
+            with (
+                patch.object(win.voice, "speak") as m_speak,
+                patch.object(win.voice, "play_file") as m_play,
+            ):
+                win._on_drag_started()
+                win._on_drag_ended()
+                win._on_udp_event("thinking", "")
+                win._on_udp_event("celebrate", "")
+                snap = build_demo_snapshot()
+                snap.models[0].remaining_pct = 5.0
+                win._on_quota_fetched(snap)
+                m_speak.assert_not_called()
+                m_play.assert_not_called()
+
+                win._on_pet_clicked()
+                self.assertEqual(m_speak.call_count + m_play.call_count, 1)
+                win._on_feed_icecream()
+                self.assertEqual(m_speak.call_count + m_play.call_count, 2)
+            win.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
